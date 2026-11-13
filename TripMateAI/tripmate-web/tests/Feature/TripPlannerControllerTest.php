@@ -52,4 +52,52 @@ class TripPlannerControllerTest extends TestCase
         $response->assertUnprocessable()
             ->assertJsonValidationErrors('travelers');
     }
+
+    public function test_chat_accepts_a_past_start_date_for_an_existing_trip(): void
+    {
+        Http::fake([
+            '127.0.0.1:8001/chat' => Http::response([
+                'reply' => 'Check the current local forecast.',
+                'answer_media' => [],
+                'answer_sources' => [],
+            ]),
+        ]);
+
+        $response = $this->postJson(route('trip.chat'), [
+            'message' => 'What should I pack?',
+            'trip' => [
+                'budget' => 10000,
+                'currency' => 'BDT',
+                'duration_days' => 2,
+                'departure_city' => 'Dhaka',
+                'start_date' => now()->subDay()->toDateString(),
+                'travel_scope' => 'local',
+                'destination' => 'Cox\'s Bazar',
+            ],
+            'plan_estimate' => [
+                'destination' => 'Cox\'s Bazar',
+                'budget' => 10000,
+                'currency' => 'BDT',
+                'estimated_total' => 8000,
+                'budget_difference' => 2000,
+                'within_budget' => true,
+                'breakdown' => [
+                    'transport' => 2000,
+                    'accommodation' => 2000,
+                    'food' => 1500,
+                    'activities' => 1000,
+                    'local_travel' => 1000,
+                    'contingency' => 500,
+                ],
+            ],
+        ]);
+
+        $response->assertOk()
+            ->assertJsonPath('reply', 'Check the current local forecast.');
+        Http::assertSent(fn ($request) =>
+            $request->url() === 'http://127.0.0.1:8001/chat'
+            && $request['plan_estimate']['estimated_total'] === 8000
+            && $request['plan_estimate']['breakdown']['transport'] === 2000
+        );
+    }
 }

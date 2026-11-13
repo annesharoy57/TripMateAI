@@ -116,10 +116,30 @@ class TripRequest(BaseModel):
         return self
 
 
+class PlanBudgetBreakdown(BaseModel):
+    transport: float = Field(ge=0)
+    accommodation: float = Field(ge=0)
+    food: float = Field(ge=0)
+    activities: float = Field(ge=0)
+    local_travel: float = Field(ge=0)
+    contingency: float = Field(ge=0)
+
+
+class PlanEstimate(BaseModel):
+    destination: str = Field(min_length=1, max_length=150)
+    budget: float = Field(gt=0)
+    currency: str = Field(pattern=r"^[A-Za-z]{3}$")
+    estimated_total: float = Field(ge=0)
+    budget_difference: float
+    within_budget: bool
+    breakdown: PlanBudgetBreakdown
+
+
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=500)
     trip: TripRequest
     history: list[dict[str, str]] = Field(default_factory=list)
+    plan_estimate: PlanEstimate | None = None
 
 
 def normalize_scope(scope: str) -> str:
@@ -224,8 +244,11 @@ def build_route_guidance(
         }
     else:
         vehicle_route = build_vehicle_route(origin, name)
+        route_country = destination.get("country")
         road_route = calculate_road_route(
             origin, name, destination.get("lat"), destination.get("lon"),
+            country_code="bd" if route_country == "Bangladesh" else None,
+            country_name=route_country if route_country != "Not confirmed" else None,
         )
     main_transport_vehicle = select_vehicle_type(vehicle_route["best_vehicle"])
     main_cost = estimate_transport_cost(
@@ -386,6 +409,8 @@ def add_local_transport_estimates(
             destination.get("lat"),
             destination.get("lon"),
             waypoints=stop_names,
+            country_code="bd" if destination.get("country") == "Bangladesh" else None,
+            country_name=destination.get("country"),
         )
         day["road_route"] = route
         local_guidance = day.get("transport", {}).get("vehicle", "Local auto-rickshaw")
@@ -663,6 +688,14 @@ def build_itinerary(
     details = {
         "destination": destination["name"], "country": destination["country"],
         "estimated_total": round(estimated_total, 2), "currency": currency,
+        "budget_breakdown": {
+            "transport": round(transport, 2),
+            "accommodation": round(accommodation, 2),
+            "food": round(food, 2),
+            "activities": round(activities, 2),
+            "local_travel": round(local_travel, 2),
+            "contingency": round(contingency, 2),
+        },
         "food_per_person_per_day": round(food_per_person_day, 2),
         "within_budget": budget_ok, "budget_difference": round(request.budget - estimated_total, 2),
         "research_source": research["url"] if research else None,
@@ -884,6 +917,14 @@ def chat_with_tripmate(request: ChatRequest):
         reply, answer_sources = answer_travel_question(
             question_type, focus, trip.model_dump(), routes, hotel_options,
             message=message,
+            plan_estimate=(
+                request.plan_estimate.model_dump()
+                if request.plan_estimate
+                and request.plan_estimate.destination.casefold() == focus["name"].casefold()
+                and request.plan_estimate.currency.casefold() == trip.currency.casefold()
+                and abs(request.plan_estimate.budget - trip.budget) < 0.01
+                else None
+            ),
         )
         if question_type == "rain":
             live_weather = get_weather(
@@ -896,7 +937,7 @@ def chat_with_tripmate(request: ChatRequest):
                     if max_rain is not None:
                         reply += f" The available Open-Meteo forecast for your dates shows a maximum daily precipitation probability of {max_rain}% across {len(rain_values)} forecast day(s); forecasts can change."
                         answer_sources.append({"name": "Open-Meteo forecast", "url": "https://open-meteo.com/"})
-        research = wikipedia_research(focus["name"])
+        research = None if question_type == "budget" else wikipedia_research(focus["name"])
         photo = None
         if question_type == "activities" and routes and routes[0]["places"]:
             photo = wikipedia_page_research(routes[0]["places"][0])
@@ -933,18 +974,56 @@ def chat_with_tripmate(request: ChatRequest):
         reply = f"I’ll look for Bangladesh destinations related to {', '.join(additions)} and compare them with your budget. Choose a result to see its day-by-day plan."
     elif mentions_past_visit and trip.visited_places:
         reply = f"I’ve marked {', '.join(sorted(mentioned_places))} as already visited. Choose a destination and I’ll avoid those stops in the itinerary."
+    elif explicit_places and matches:
+        selected = next(
+            (
+                option
+                for group in groups.values()
+                for option in group
+                if option["name"] == explicit_places[0]["name"]
+            ),
+            None,
+        )
+        if selected:
+            summary_words = selected["summary"].split()
+            summary = " ".join(summary_words[:45])
+            if len(summary_words) > 45:
+                summary = summary.rstrip(".,;:") + "…"
+            reply = (
+                f"{selected['name']}: {summary} "
+                "Ask me about attractions, hotels, routes, or a day-by-day plan."
+            )
+            if selected.get("source"):
+                answer_sources.append(selected["source"])
+            if selected.get("image_url"):
+                answer_media.append({
+                    "image_url": selected["image_url"],
+                    "alt": f"Photo of {selected['name']}",
+                    "source_name": selected.get("source", {}).get("name", "Source"),
+                    "source_url": selected.get("source", {}).get("url", ""),
+                })
+        else:
+            reply = f"I couldn’t retrieve a reliable overview of {explicit_places[0]['name']} just now. Ask me about a specific attraction or trip detail."
     elif matches:
         reply = "I’ve refreshed the destination ideas using your message and trip details. Tell me what kind of place you want, or choose a destination to build its itinerary."
     else:
         reply = "I couldn’t find a matching destination in the current Bangladesh catalog. Try a preference such as mountains, beaches, nature, history, or tea gardens."
-    local_result = generate_reply(
-        message,
-        trip.model_dump(),
-        groups,
-        request.history,
-        knowledge_base=get_knowledge_base(),
-        fallback_reply=reply,
+    deterministic_reply = bool(
+        question_type or additions or mentions_past_visit
+        or (requested_country and explicit_places)
+        or (explicit_places and matches)
     )
+    if deterministic_reply:
+        local_result = {"reply": reply, "sources": [], "status": "tripmate_tools"}
+    else:
+        local_result = generate_reply(
+            message,
+            trip.model_dump(),
+            groups,
+            request.history,
+            knowledge_base=get_knowledge_base(),
+            fallback_reply=reply,
+        )
     reply = local_result["reply"]
     answer_sources.extend(local_result["sources"])
     agent_status = local_result["status"]
@@ -1051,8 +1130,12 @@ def plan_trip(request: TripRequest):
             })
         if road_route["status"] == "ready":
             sources.append({
-                "name": "OpenRouteService",
-                "url": "https://openrouteservice.org/",
+                "name": road_route["provider"].split("/")[-1].strip(),
+                "url": (
+                    "https://project-osrm.org/"
+                    if road_route["provider"].endswith("OSRM")
+                    else "https://openrouteservice.org/"
+                ),
                 "type": "driving route",
             })
         for day in daily_plan:

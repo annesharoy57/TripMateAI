@@ -2525,6 +2525,7 @@ body.trip-scene-open {
         const sendChatMessageButton = document.getElementById('sendChatMessageButton');
         let selectedDestination = '';
         let currentPlanPayload = null;
+        let currentPlanResult = null;
         let tripRouteMap = null;
         let tripRouteLayers = null;
         const clientChatHistory = [];
@@ -2610,7 +2611,10 @@ body.trip-scene-open {
             window.setTimeout(() => tripRouteMap.invalidateSize(), 0);
 
             if (roadRoute.status === 'ready') {
-                routeMapStatus.textContent = `OpenRouteService driving route: ${Number(roadRoute.distance_km).toLocaleString()} km, about ${Number(roadRoute.duration_minutes).toLocaleString()} minutes (not live traffic).`;
+                const routeProvider = roadRoute.provider && roadRoute.provider.includes('OSRM')
+                    ? 'OpenStreetMap driving route'
+                    : 'OpenRouteService driving route';
+                routeMapStatus.textContent = `${routeProvider}: ${Number(roadRoute.distance_km).toLocaleString()} km, about ${Number(roadRoute.duration_minutes).toLocaleString()} minutes (not live traffic).`;
             } else {
                 routeMapStatus.textContent = roadRoute.note || 'Showing OpenStreetMap locations; a calculated driving route is unavailable.';
             }
@@ -2638,6 +2642,7 @@ body.trip-scene-open {
             if (tripResult.hidden) plannerScrollPosition = window.scrollY;
             if (newSearch) {
                 chatHistoryGeneration++;
+                currentPlanResult = null;
                 tripResultTitle.textContent = 'Finding trip options';
                 tripSummary.textContent = '';
                 tripSceneMessage.className = 'trip-scene-message';
@@ -2761,8 +2766,22 @@ body.trip-scene-open {
             }
         }
 
-        function showTripResult(result, payload, { preserveStretch = false } = {}) {
-            const body = result && result.data && typeof result.data === 'object' ? result.data : result;
+        function showTripResult(result, payload, {
+            preserveStretch = false,
+            preservePlan = false
+        } = {}) {
+            const incoming = result && result.data && typeof result.data === 'object' ? result.data : result;
+            const body = preservePlan && currentPlanResult
+                ? {
+                    ...currentPlanResult,
+                    ...incoming,
+                    itinerary: incoming.itinerary || currentPlanResult.itinerary || '',
+                    route_guidance: incoming.route_guidance || currentPlanResult.route_guidance,
+                    daily_plan: Array.isArray(incoming.daily_plan) ? incoming.daily_plan : currentPlanResult.daily_plan,
+                    hotel_options: Array.isArray(incoming.hotel_options) ? incoming.hotel_options : currentPlanResult.hotel_options
+                }
+                : incoming;
+            currentPlanResult = body;
             currentPlanPayload = { ...(body.trip || payload) };
             const itinerary = typeof body.itinerary === 'string' ? body.itinerary.trim() : '';
             tripResultTitle.textContent = itinerary ? 'Your selected destination plan' : 'Choose a destination to plan';
@@ -2945,6 +2964,13 @@ body.trip-scene-open {
                     if (day.transport.guidance) {
                         transport.appendChild(document.createTextNode(day.transport.guidance));
                     }
+                    const unmappedStops = day.road_route && Array.isArray(day.road_route.unmapped_waypoints)
+                        ? day.road_route.unmapped_waypoints : [];
+                    if (unmappedStops.length) {
+                        const mapNote = document.createElement('span');
+                        mapNote.textContent = `\nNot mapped because the location could not be verified: ${unmappedStops.join(', ')}.`;
+                        transport.appendChild(mapNote);
+                    }
                     (Array.isArray(day.transport_segments) ? day.transport_segments : []).forEach(segment => {
                         const fare = segment.fare || {};
                         const cost = fare.status === 'estimated_range'
@@ -3089,13 +3115,28 @@ body.trip-scene-open {
             sendChatMessageButton.disabled = true;
             sendChatMessageButton.textContent = 'Thinking...';
             try {
+                const planDetails = currentPlanResult && currentPlanResult.details;
+                const planEstimate = planDetails
+                    && planDetails.budget_breakdown
+                    && currentPlanPayload.destination === planDetails.destination
+                    && String(currentPlanPayload.currency).toUpperCase() === String(planDetails.currency).toUpperCase()
+                    ? {
+                        destination: planDetails.destination,
+                        budget: currentPlanPayload.budget,
+                        currency: planDetails.currency,
+                        estimated_total: planDetails.estimated_total,
+                        budget_difference: planDetails.budget_difference,
+                        within_budget: planDetails.within_budget,
+                        breakdown: planDetails.budget_breakdown
+                    }
+                    : null;
                 const response = await fetch(@json(route('trip.chat')), {
                     method: 'POST', credentials: 'same-origin',
                     headers: {
                         'Content-Type': 'application/json', 'Accept': 'application/json',
                         'X-CSRF-TOKEN': document.querySelector('meta[name="csrf-token"]').content
                     },
-                    body: JSON.stringify({ message, trip: currentPlanPayload, history })
+                    body: JSON.stringify({ message, trip: currentPlanPayload, history, plan_estimate: planEstimate })
                 });
                 const result = await response.json();
                 if (result.needs_signup) {
@@ -3103,7 +3144,7 @@ body.trip-scene-open {
                     return;
                 }
                 if (!response.ok) throw new Error(getReadableError(result, response.status));
-                showTripResult(result, currentPlanPayload, { preserveStretch: true });
+                showTripResult(result, currentPlanPayload, { preserveStretch: true, preservePlan: true });
                 displayFormMessage(result.budget_warning || 'TripMate updated the recommendations from your message.', result.budget_warning ? 'warning' : 'success');
             } catch (error) {
                 appendChatMessage(error.message || 'I could not reach the TripMate service. Try again.', 'assistant');

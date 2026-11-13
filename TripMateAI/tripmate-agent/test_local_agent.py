@@ -158,7 +158,6 @@ class LocalAgentTests(unittest.TestCase):
         actions = [
             '{"tool":"search_web","query":"official Sundarbans visitor access"}',
             '{"tool":"read_page","url":"https://example.org/sundarbans"}',
-            '{"answer":"ready"}',
             "Use licensed local operators and confirm current permits and access.",
         ]
         with (
@@ -187,7 +186,7 @@ class LocalAgentTests(unittest.TestCase):
             source["url"] == "https://example.org/sundarbans"
             for source in result["sources"]
         ))
-        self.assertEqual(model.call_count, 4)
+        self.assertEqual(model.call_count, 3)
         self.assertIn("Previous tool results", model.call_args_list[1].args[1])
 
     def test_web_search_returns_secure_sources_and_page_extraction_ignores_scripts(self):
@@ -285,7 +284,7 @@ class LocalAgentTests(unittest.TestCase):
 
     def test_chat_endpoint_uses_local_agent_and_returns_its_status(self):
         request = ChatRequest(
-            message="Show me a beach destination.",
+            message="Can you help me choose a destination?",
             trip=TripRequest(
                 budget=20000,
                 currency="BDT",

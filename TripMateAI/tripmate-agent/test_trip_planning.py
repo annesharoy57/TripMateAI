@@ -3,6 +3,7 @@ import os
 import unittest
 from datetime import date
 from unittest.mock import patch
+from urllib.error import URLError
 
 from app.main import (
     ChatRequest,
@@ -19,7 +20,12 @@ from app.main import (
     finalize_transport_estimates,
 )
 from app.conversation import answer_travel_question, classify_travel_question
-from app.research import build_vehicle_route, calculate_road_route, destination_days
+from app.research import (
+    _openstreetmap_geocode,
+    build_vehicle_route,
+    calculate_road_route,
+    destination_days,
+)
 from app.transport import estimate_transport_cost, select_vehicle_type
 
 
@@ -204,11 +210,13 @@ class TripPlanningTests(unittest.TestCase):
             patch("app.main.generate_reply", return_value={
                 "reply": "Here is the answer to your question.",
                 "sources": [], "status": "local_model",
-            }),
+            }) as local_agent,
         ):
             result = chat_with_tripmate(request)
 
-        self.assertEqual(result["reply"], "Here is the answer to your question.")
+        local_agent.assert_not_called()
+        self.assertIn("beach", result["reply"].lower())
+        self.assertNotEqual(result["reply"], result["budget_warning"])
         self.assertIn("budget is too low", result["budget_warning"])
 
     def test_unrelated_chat_does_not_run_destination_discovery(self):
@@ -228,6 +236,66 @@ class TripPlanningTests(unittest.TestCase):
         discovery.assert_not_called()
         self.assertEqual(result["reply"], "A passport is an official travel document.")
         self.assertEqual(result["trip"]["destination"], "Sylhet")
+
+    def test_named_destination_question_gets_a_concise_sourced_answer_without_model(self):
+        request = ChatRequest(
+            message="Tell me more about Cox's Bazar.",
+            trip=TripRequest(**trip_payload(destination="Cox's Bazar")),
+        )
+        option = {
+            "name": "Cox's Bazar",
+            "summary": "A popular coastal town with a long beach and seafood.",
+            "image_url": "https://example.org/cox.jpg",
+            "source": {"name": "Tourism Board", "url": "https://example.org/cox"},
+        }
+        with (
+            patch("app.main.discover_destinations", return_value={
+                "within_budget": [option], "stretch": [],
+            }),
+            patch("app.main.generate_reply") as local_agent,
+        ):
+            result = chat_with_tripmate(request)
+
+        local_agent.assert_not_called()
+        self.assertIn("popular coastal town", result["reply"])
+        self.assertLessEqual(len(result["reply"].split()), 60)
+        self.assertEqual(result["agent_status"], "tripmate_tools")
+        self.assertEqual(result["answer_sources"], [option["source"]])
+        self.assertEqual(result["answer_media"][0]["image_url"], option["image_url"])
+
+    def test_budget_question_uses_current_plan_estimate_without_model(self):
+        request = ChatRequest(
+            message="Can you explain whether the budget is enough and what I should prioritize?",
+            trip=TripRequest(**trip_payload(
+                budget=30000,
+                destination="Cox's Bazar",
+            )),
+            plan_estimate={
+                "destination": "Cox's Bazar",
+                "budget": 30000,
+                "currency": "BDT",
+                "estimated_total": 12845,
+                "budget_difference": 17155,
+                "within_budget": True,
+                "breakdown": {
+                    "transport": 3520,
+                    "accommodation": 2450,
+                    "food": 2100,
+                    "activities": 1400,
+                    "local_travel": 3025,
+                    "contingency": 350,
+                },
+            },
+        )
+
+        with patch("app.main.generate_reply") as local_agent:
+            result = chat_with_tripmate(request)
+
+        local_agent.assert_not_called()
+        self.assertIn("BDT 12,845", result["reply"])
+        self.assertIn("BDT 17,155", result["reply"])
+        self.assertIn("transport (BDT 3,520)", result["reply"])
+        self.assertEqual(result["agent_status"], "tripmate_tools")
 
     def test_foreign_currency_budget_and_estimates_use_the_same_rate(self):
         request = TripRequest(**trip_payload(
@@ -323,12 +391,14 @@ class TripPlanningTests(unittest.TestCase):
             patch("app.main.generate_reply", return_value={
                 "reply": "Check current operator fares and schedules.",
                 "sources": [], "status": "local_model",
-            }),
+            }) as local_agent,
         ):
             result = chat_with_tripmate(request)
 
         discovery.assert_not_called()
-        self.assertEqual(result["reply"], "Check current operator fares and schedules.")
+        local_agent.assert_not_called()
+        self.assertEqual(result["agent_status"], "tripmate_tools")
+        self.assertIn("could not calculate a road distance", result["reply"])
 
     def test_sundarbans_route_identifies_coach_and_licensed_boat_legs(self):
         route = build_vehicle_route("Dhaka", "Sundarbans")
@@ -447,14 +517,182 @@ class TripPlanningTests(unittest.TestCase):
 
     @patch.dict(os.environ, {"OPENROUTESERVICE_API_KEY": ""})
     @patch("app.research._openstreetmap_geocode", return_value=(23.8, 90.4))
-    def test_openstreetmap_pins_remain_available_without_route_api_key(self, _):
+    @patch("app.research.urlopen")
+    def test_osrm_fallback_calculates_route_without_api_key(self, mocked_urlopen, _):
+        mocked_urlopen.return_value.__enter__.return_value.read.return_value = json.dumps({
+            "routes": [{
+                "distance": 244500,
+                "duration": 18000,
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[90.4, 23.8], [91.8, 24.9]],
+                },
+                "legs": [{"distance": 244500, "duration": 18000}],
+            }],
+        }).encode("utf-8")
+
         route = calculate_road_route("Dhaka", "Sylhet", 24.9, 91.8)
 
-        self.assertEqual(route["status"], "needs_api_key")
+        self.assertEqual(route["status"], "ready")
+        self.assertTrue(route["provider"].endswith("OSRM"))
+        self.assertIsNotNone(route["origin"])
+        self.assertIsNotNone(route["destination"])
+        self.assertEqual(route["distance_km"], 244.5)
+        self.assertEqual(route["duration_minutes"], 300)
+        self.assertIsNotNone(route["geometry"])
+        self.assertIsNotNone(route["route_url"])
+        self.assertIn("router.project-osrm.org", mocked_urlopen.call_args.args[0].full_url)
+
+    @patch.dict(os.environ, {"OPENROUTESERVICE_API_KEY": ""})
+    @patch("app.research._openstreetmap_geocode", side_effect=[
+        (23.8, 90.4), (24.0, 91.0), None,
+    ])
+    @patch("app.research.urlopen")
+    def test_missing_waypoint_keeps_verified_route_and_marks_it_partial(
+        self, mocked_urlopen, _,
+    ):
+        mocked_urlopen.return_value.__enter__.return_value.read.return_value = json.dumps({
+            "routes": [{
+                "distance": 100000,
+                "duration": 7200,
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [[90.4, 23.8], [91.0, 24.0], [91.8, 24.9]],
+                },
+                "legs": [
+                    {"distance": 50000, "duration": 3600},
+                    {"distance": 50000, "duration": 3600},
+                ],
+            }],
+        }).encode("utf-8")
+
+        route = calculate_road_route(
+            "Dhaka",
+            "Sylhet",
+            24.9,
+            91.8,
+            waypoints=["Verified stop", "Unverified stop"],
+            country_code="bd",
+            country_name="Bangladesh",
+        )
+
+        self.assertEqual(route["status"], "partial")
+        self.assertEqual(route["unmapped_waypoints"], ["Unverified stop"])
+        self.assertEqual(route["segments"][0]["to"], "Verified stop")
+        self.assertEqual(route["segments"][1]["from"], "Verified stop")
+        self.assertIsNotNone(route["origin"])
+        self.assertIsNotNone(route["destination"])
+
+    @patch.dict(os.environ, {"OPENROUTESERVICE_API_KEY": ""})
+    @patch("app.research._openstreetmap_geocode", return_value=(23.8, 90.4))
+    @patch("app.research.urlopen", side_effect=URLError("offline"))
+    def test_map_pins_remain_when_public_router_is_unavailable(self, _, __):
+        route = calculate_road_route("Dhaka", "Sylhet", 24.9, 91.8)
+
+        self.assertEqual(route["status"], "unavailable")
         self.assertIsNotNone(route["origin"])
         self.assertIsNotNone(route["destination"])
         self.assertIsNone(route["geometry"])
-        self.assertIsNotNone(route["route_url"])
+
+    @patch.dict(os.environ, {"OPENROUTESERVICE_API_KEY": ""})
+    @patch("app.research._openstreetmap_geocode", side_effect=[(23.8, 90.4), (25.8, 88.9)])
+    @patch("app.research.urlopen", side_effect=URLError("offline"))
+    def test_custom_destination_geocode_is_not_scoped_to_departure_city(
+        self, _, geocode,
+    ):
+        route = calculate_road_route("Dhaka", "Railway Station", None, None)
+
+        self.assertEqual(route["status"], "unavailable")
+        self.assertEqual(
+            [call.args[0] for call in geocode.call_args_list],
+            ["Dhaka", "Railway Station"],
+        )
+
+    def test_missing_nominatim_result_uses_photon_only_for_matching_nearby_country(self):
+        _openstreetmap_geocode.cache_clear()
+        photon_results = {
+            "features": [
+                {
+                    "geometry": {"coordinates": [77.2, 28.6]},
+                    "properties": {"country": "India", "name": "Inani"},
+                },
+                {
+                    "geometry": {"coordinates": [92.085879, 21.1506551]},
+                    "properties": {"country": "Bangladesh", "name": "Inani National Park"},
+                },
+                {
+                    "geometry": {"coordinates": [92.086, 21.1507]},
+                    "properties": {"country": "Bangladesh", "name": "Inani Beach"},
+                },
+            ],
+        }
+        with patch(
+            "app.research.fetch_json",
+            side_effect=[None, photon_results],
+        ) as fetch:
+            coordinates = _openstreetmap_geocode(
+                "Inani Beach, Cox's Bazar",
+                country_code="bd",
+                country_name="Bangladesh",
+                focus=None,
+            )
+
+        self.assertEqual(coordinates, (21.1507, 92.086))
+        self.assertIn("countrycodes=bd", fetch.call_args_list[0].args[0])
+        self.assertIn("photon.komoot.io", fetch.call_args_list[1].args[0])
+
+    def test_geocoding_does_not_substitute_a_nearby_differently_named_place(self):
+        _openstreetmap_geocode.cache_clear()
+        with patch(
+            "app.research.fetch_json",
+            side_effect=[
+                [{"lat": "21.1506551", "lon": "92.085879", "name": "Inani National Park"}],
+                {"features": [{
+                    "geometry": {"coordinates": [92.085879, 21.1506551]},
+                    "properties": {
+                        "country": "Bangladesh",
+                        "name": "Inani National Park",
+                    },
+                }]},
+            ],
+        ):
+            coordinates = _openstreetmap_geocode(
+                "Inani Beach, Cox's Bazar",
+                country_code="bd",
+                country_name="Bangladesh",
+                focus=(21.4272, 92.0058),
+            )
+
+        self.assertIsNone(coordinates)
+
+    def test_geocoding_rejects_a_matching_name_far_from_the_destination_area(self):
+        _openstreetmap_geocode.cache_clear()
+        far_result = {
+            "lat": "21.1449423",
+            "lon": "92.0776515",
+            "name": "Cox's Bazar Beach",
+        }
+        with patch(
+            "app.research.fetch_json",
+            side_effect=[
+                [far_result],
+                {"features": [{
+                    "geometry": {"coordinates": [92.0776515, 21.1449423]},
+                    "properties": {
+                        "country": "Bangladesh",
+                        "name": "Cox's Bazar Beach",
+                    },
+                }]},
+            ],
+        ):
+            coordinates = _openstreetmap_geocode(
+                "Cox's Bazar Beach, Cox's Bazar",
+                country_code="bd",
+                country_name="Bangladesh",
+                focus=(21.4272, 92.0058),
+            )
+
+        self.assertIsNone(coordinates)
 
     @patch.dict(os.environ, {"OPENROUTESERVICE_API_KEY": "test-key"})
     @patch("app.research._openstreetmap_geocode", return_value=(23.8, 90.4))

@@ -8,7 +8,9 @@ tools; they are not delegated to the language model. For open-ended questions,
 Qwen selects from a bounded set of validated research tools: local knowledge
 search, DuckDuckGo web search, and extraction of pages returned by that search.
 Python executes the requested tools and supplies their results back to Qwen for
-up to three sequential tool calls before answer generation.
+up to two sequential tool calls before answer generation.
+Common budget questions use the active itinerary's exact estimate and cost
+breakdown, so that answer does not wait on local model inference.
 
 ## Set up the local model
 
@@ -96,20 +98,27 @@ The model's license, runtime, and knowledge base are self-managed locally.
 Some existing TripMate features still use public non-AI services for optional
 research, weather, geocoding, and routing; those are described below.
 
-TripMate displays OpenStreetMap tiles and geocodes departure cities with the
-OpenStreetMap Nominatim service. Driving distance and duration are calculated
-with OpenRouteService using OpenStreetMap data.
+TripMate displays OpenStreetMap tiles and geocodes places with OpenStreetMap
+Nominatim, with a country-checked Photon fallback for missing locations.
+Candidates must match the requested place name and be within 25 km of the
+destination area; a distant or differently named feature is left unmapped
+rather than mislabeled.
+Driving distance and duration are calculated
+with OpenRouteService using OpenStreetMap data. If no OpenRouteService key is
+configured, TripMate tries the public OSRM router for driving routes instead.
+Both providers return road routes only, not live traffic or public-transport
+routes; availability and usage limits depend on the provider.
 
-To enable calculated driving routes:
+To use OpenRouteService as the preferred driving router:
 
 1. Create a key in your OpenRouteService account.
 2. Add `OPENROUTESERVICE_API_KEY=your-key` to `tripmate-agent/.env`.
    Keep `.env` local; do not commit or share the key.
 3. Restart the Python agent.
 
-Copy `.env.example` as a starting point. Without the key, the planner can still
-show OpenStreetMap pins, but it cannot calculate road distance or duration, so
-it will not invent a distance-based fare range.
+Copy `.env.example` as a starting point. Without the key, TripMate falls back
+to the public OSRM service. If neither router is reachable, it still shows
+OpenStreetMap pins but does not invent a distance-based fare range.
 
 OpenRouteService's `driving-car` profile describes a road route only. It does
 not calculate bus, train, ferry, flight, fare, or live-traffic data.

@@ -1,6 +1,7 @@
 """Public destination research helpers used by the planning agent."""
 
 import json
+import math
 import os
 import re
 import threading
@@ -171,6 +172,7 @@ def fetch_json(url: str, timeout: float = 4.0) -> dict[str, Any] | list[Any] | N
 
 _nominatim_lock = threading.Lock()
 _last_nominatim_request = 0.0
+_MAX_WAYPOINT_DISTANCE_KM = 25.0
 _exchange_rate_lock = threading.Lock()
 _exchange_rate_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
@@ -212,9 +214,54 @@ def currency_to_bdt_rate(currency: str) -> dict[str, Any]:
         return dict(result)
 
 
+def _distance_km(first: tuple[float, float], second: tuple[float, float]) -> float:
+    latitude1, longitude1 = map(math.radians, first)
+    latitude2, longitude2 = map(math.radians, second)
+    latitude_delta = latitude2 - latitude1
+    longitude_delta = longitude2 - longitude1
+    value = (
+        math.sin(latitude_delta / 2) ** 2
+        + math.cos(latitude1) * math.cos(latitude2)
+        * math.sin(longitude_delta / 2) ** 2
+    )
+    return 6371 * 2 * math.asin(math.sqrt(value))
+
+
+def _geocode_name_matches(location: str, candidate: str) -> bool:
+    requested_name = location.split(",", 1)[0]
+
+    def tokens(value: str) -> set[str]:
+        normalized = re.sub(r"['’]s\b", "", value.casefold())
+        normalized = re.sub(r"['’]", "", normalized)
+        return set(re.findall(r"[^\W_]+", normalized, flags=re.UNICODE))
+
+    requested_tokens = tokens(requested_name)
+    return bool(requested_tokens) and requested_tokens.issubset(tokens(candidate))
+
+
 @lru_cache(maxsize=128)
-def _openstreetmap_geocode(location: str) -> tuple[float, float] | None:
+def _openstreetmap_geocode(
+    location: str, country_code: str | None = None,
+    country_name: str | None = None,
+    focus: tuple[float, float] | None = None,
+) -> tuple[float, float] | None:
     global _last_nominatim_request
+    query = location
+    if country_name and country_name.casefold() not in location.casefold():
+        query = f"{location}, {country_name}"
+    parameters: dict[str, Any] = {
+        "q": query,
+        "format": "jsonv2",
+        "limit": 1,
+    }
+    if country_code:
+        parameters["countrycodes"] = country_code
+    if focus:
+        latitude, longitude = focus
+        parameters["viewbox"] = (
+            f"{longitude - 1.5},{latitude + 1.5},"
+            f"{longitude + 1.5},{latitude - 1.5}"
+        )
     with _nominatim_lock:
         delay = 1.0 - (time.monotonic() - _last_nominatim_request)
         if delay > 0:
@@ -222,25 +269,76 @@ def _openstreetmap_geocode(location: str) -> tuple[float, float] | None:
         data = fetch_json(
             "https://nominatim.openstreetmap.org/search?"
             + urlencode({
-                "q": location,
-                "format": "jsonv2",
-                "limit": 1,
+                **parameters,
                 **({"email": os.environ["NOMINATIM_EMAIL"]} if os.getenv("NOMINATIM_EMAIL") else {}),
             }),
             timeout=8.0,
         )
         _last_nominatim_request = time.monotonic()
-    if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        try:
+            candidate_name = str(
+                data[0].get("name") or data[0].get("display_name") or ""
+            )
+            if not _geocode_name_matches(location, candidate_name):
+                raise ValueError("The geocoder result did not match the requested place.")
+            coordinates = float(data[0]["lat"]), float(data[0]["lon"])
+            if not focus or _distance_km(coordinates, focus) <= _MAX_WAYPOINT_DISTANCE_KM:
+                return coordinates
+        except (KeyError, TypeError, ValueError):
+            pass
+
+    return _photon_geocode(query, country_name, focus) if country_name else None
+
+
+def _photon_geocode(
+    query: str, country_name: str | None,
+    focus: tuple[float, float] | None,
+) -> tuple[float, float] | None:
+    parameters = {"q": query, "limit": 5, "lang": "en"}
+    if focus:
+        parameters.update({
+            "lat": str(focus[0]),
+            "lon": str(focus[1]),
+            "zoom": "10",
+        })
+    data = fetch_json(
+        "https://photon.komoot.io/api/?" + urlencode(parameters),
+        timeout=8.0,
+    )
+    if not isinstance(data, dict) or not isinstance(data.get("features"), list):
         return None
-    try:
-        return float(data[0]["lat"]), float(data[0]["lon"])
-    except (KeyError, TypeError, ValueError):
-        return None
+    for feature in data["features"]:
+        if not isinstance(feature, dict):
+            continue
+        properties = feature.get("properties")
+        geometry = feature.get("geometry")
+        if not isinstance(properties, dict) or not isinstance(geometry, dict):
+            continue
+        if (
+            not country_name
+            or str(properties.get("country", "")).casefold() != country_name.casefold()
+        ):
+            continue
+        if not _geocode_name_matches(query, str(properties.get("name") or "")):
+            continue
+        coordinates = geometry.get("coordinates")
+        if not isinstance(coordinates, list) or len(coordinates) < 2:
+            continue
+        try:
+            point = float(coordinates[1]), float(coordinates[0])
+        except (TypeError, ValueError):
+            continue
+        if focus and _distance_km(point, focus) > _MAX_WAYPOINT_DISTANCE_KM:
+            continue
+        return point
+    return None
 
 
 def calculate_road_route(
     origin: str, destination: str, destination_lat: float | None,
     destination_lon: float | None, waypoints: list[str] | None = None,
+    country_code: str | None = None, country_name: str | None = None,
 ) -> dict[str, Any]:
     """Geocode with OSM and calculate a driving route with ORS when configured."""
     result: dict[str, Any] = {
@@ -256,30 +354,42 @@ def calculate_road_route(
         "duration_minutes": None,
         "route_url": None,
     }
-    start = _openstreetmap_geocode(origin)
+    start = _openstreetmap_geocode(
+        origin, country_code=country_code, country_name=country_name,
+    )
     if start is None:
         result["status"] = "origin_not_found"
         result["note"] = f"OpenStreetMap could not locate the departure city “{origin}”."
         return result
 
     if destination_lat is None or destination_lon is None:
-        end = _openstreetmap_geocode(f"{destination}, {origin}, Bangladesh")
+        # Do not bias the destination search toward the departure city; that can
+        # resolve a nearby place with the same name instead of the requested one.
+        end = _openstreetmap_geocode(
+            destination, country_code=country_code, country_name=country_name,
+        )
         if end is None:
             result["status"] = "destination_not_found"
             result["note"] = f"OpenStreetMap could not locate “{destination}”."
             return result
     else:
         end = (float(destination_lat), float(destination_lon))
+    result["origin"] = {"lat": start[0], "lon": start[1], "label": origin}
+    result["destination"] = {"lat": end[0], "lon": end[1], "label": destination}
     points = [start]
     geocoded_waypoints = []
+    unmapped_waypoints = []
     for waypoint in waypoints or []:
+        location = f"{waypoint}, {destination}"
         coordinates = _openstreetmap_geocode(
-            f"{waypoint}, {destination}, Bangladesh"
+            location,
+            country_code=country_code,
+            country_name=country_name,
+            focus=end,
         )
         if coordinates is None:
-            result["status"] = "waypoint_not_found"
-            result["note"] = f"OpenStreetMap could not locate itinerary stop “{waypoint}”."
-            return result
+            unmapped_waypoints.append(waypoint)
+            continue
         points.append(coordinates)
         geocoded_waypoints.append({
             "lat": coordinates[0],
@@ -287,52 +397,63 @@ def calculate_road_route(
             "label": waypoint,
         })
     points.append(end)
-    result["origin"] = {"lat": start[0], "lon": start[1], "label": origin}
-    result["destination"] = {"lat": end[0], "lon": end[1], "label": destination}
     result["waypoints"] = geocoded_waypoints
+    result["unmapped_waypoints"] = unmapped_waypoints
     result["route_url"] = "https://www.openstreetmap.org/directions?" + urlencode({
         "engine": "fossgis_osrm_car",
         "route": ";".join(f"{latitude},{longitude}" for latitude, longitude in points),
     })
 
     api_key = os.getenv("OPENROUTESERVICE_API_KEY", "").strip()
-    if not api_key:
-        result["status"] = "needs_api_key"
-        result["note"] = (
-            "The map uses OpenStreetMap. Add OPENROUTESERVICE_API_KEY to the agent's "
-            "environment to calculate driving distance and duration."
+    if api_key:
+        router = "OpenRouteService"
+        request = Request(
+            "https://api.openrouteservice.org/v2/directions/driving-car/geojson",
+            data=json.dumps({
+                "coordinates": [[longitude, latitude] for latitude, longitude in points],
+            }).encode("utf-8"),
+            headers={
+                "Authorization": api_key,
+                "Content-Type": "application/json",
+                "Accept": "application/geo+json",
+            },
+            method="POST",
         )
-        return result
-
-    request = Request(
-        "https://api.openrouteservice.org/v2/directions/driving-car/geojson",
-        data=json.dumps({
-            "coordinates": [[longitude, latitude] for latitude, longitude in points],
-        }).encode("utf-8"),
-        headers={
-            "Authorization": api_key,
-            "Content-Type": "application/json",
-            "Accept": "application/geo+json",
-        },
-        method="POST",
-    )
+    else:
+        router = "OSRM"
+        coordinates = ";".join(
+            f"{longitude},{latitude}" for latitude, longitude in points
+        )
+        request = Request(
+            f"https://router.project-osrm.org/route/v1/driving/{coordinates}?"
+            "overview=full&geometries=geojson&steps=false",
+            headers={"User-Agent": "TripMateAI/1.0 (travel planning)"},
+        )
+    result["provider"] = f"OpenStreetMap / {router}"
     try:
         with urlopen(request, timeout=12.0) as response:
             data = json.loads(response.read().decode("utf-8"))
     except HTTPError as error:
-        result["note"] = f"OpenRouteService could not calculate this road route (HTTP {error.code})."
+        result["note"] = f"{router} could not calculate this road route (HTTP {error.code})."
         return result
     except (URLError, TimeoutError, OSError, json.JSONDecodeError):
-        result["note"] = "OpenRouteService is temporarily unavailable; the OSM map pins are still shown."
+        result["note"] = f"{router} is temporarily unavailable; the OSM map pins are still shown."
         return result
 
     try:
-        feature = data["features"][0]
-        summary = feature["properties"]["summary"]
-        geometry = feature["geometry"]
-        distance = float(summary["distance"])
-        duration = float(summary["duration"])
-        route_segments = feature["properties"]["segments"]
+        if api_key:
+            feature = data["features"][0]
+            summary = feature["properties"]["summary"]
+            geometry = feature["geometry"]
+            distance = float(summary["distance"])
+            duration = float(summary["duration"])
+            route_segments = feature["properties"]["segments"]
+        else:
+            route = data["routes"][0]
+            geometry = route["geometry"]
+            distance = float(route["distance"])
+            duration = float(route["duration"])
+            route_segments = route["legs"]
         coordinates = geometry["coordinates"]
         if (
             geometry.get("type") != "LineString"
@@ -343,14 +464,15 @@ def calculate_road_route(
         ):
             raise ValueError("Invalid route geometry")
         segment_results = []
+        waypoint_names = [point["label"] for point in geocoded_waypoints]
         for index, segment in enumerate(route_segments):
             segment_distance = float(segment["distance"])
             segment_duration = float(segment["duration"])
             segment_results.append({
-                "from": origin if index == 0 else (waypoints or [])[index - 1],
+                "from": origin if index == 0 else waypoint_names[index - 1],
                 "to": (
-                    (waypoints or [])[index]
-                    if index < len(waypoints or [])
+                    waypoint_names[index]
+                    if index < len(waypoint_names)
                     else destination
                 ),
                 "distance_km": round(segment_distance / 1000, 1),
@@ -361,13 +483,20 @@ def calculate_road_route(
         return result
 
     result.update({
-        "status": "ready",
+        "status": "partial" if unmapped_waypoints else "ready",
         "geometry": geometry,
         "segments": segment_results,
         "distance_km": round(distance / 1000, 1),
         "duration_minutes": round(duration / 60),
         "note": (
-            "Driving distance and time are calculated by OpenRouteService from OpenStreetMap data. "
+            (
+                "Could not verify map locations for "
+                + ", ".join(unmapped_waypoints)
+                + "; those stops are omitted from this route. "
+            )
+            if unmapped_waypoints else ""
+        ) + (
+            f"Driving distance and time are calculated by {router} from OpenStreetMap data. "
             "This is a road route, not a live traffic report or a bus/train/ferry itinerary."
         ),
     })
