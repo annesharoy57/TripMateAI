@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from datetime import datetime, timezone
+from html import unescape
 from html.parser import HTMLParser
 from functools import lru_cache
 from typing import Any
@@ -14,28 +15,67 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
+from app.local_model import (
+    LocalModelUnavailable,
+    google_grounded_search,
+    google_search_grounding_available,
+)
+
 
 class _ResearchHTMLParser(HTMLParser):
     """Extract readable page text while ignoring non-content elements."""
 
     _ignored_tags = {"script", "style", "noscript", "svg", "nav", "footer", "header", "form"}
+    _ignored_classes = {
+        "ambox", "catlinks", "hatnote", "infobox", "metadata", "mw-cite-backlink",
+        "mw-editsection", "mw-footer", "mw-head", "mw-head-base",
+        "mw-indicators", "mw-jump-link", "mw-navigation", "mw-page-base",
+        "mw-panel", "mw-references-wrap", "mw-table-of-contents", "navbox",
+        "printfooter", "refbegin", "reflist", "shortdescription", "sidebar",
+        "sistersitebox", "toc", "vector-toc",
+    }
+    _ignored_ids = {"catlinks"}
+    _void_tags = {
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "param", "source", "track", "wbr",
+    }
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.title_parts: list[str] = []
         self.text_parts: list[str] = []
+        self.paragraph_parts: list[str] = []
         self._in_title = False
         self._ignored_depth = 0
+        self._paragraph_depth = 0
+        self._tag_stack: list[tuple[str, bool]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in self._ignored_tags:
+        attributes = dict(attrs)
+        classes = set((attributes.get("class") or "").split())
+        ignored = (
+            tag in self._ignored_tags
+            or bool(classes.intersection(self._ignored_classes))
+            or attributes.get("id") in self._ignored_ids
+        )
+        if tag not in self._void_tags:
+            self._tag_stack.append((tag, ignored))
+        if ignored:
             self._ignored_depth += 1
+        if tag == "p":
+            self._paragraph_depth += 1
         elif tag == "title":
             self._in_title = True
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in self._ignored_tags and self._ignored_depth:
-            self._ignored_depth -= 1
+        for index in range(len(self._tag_stack) - 1, -1, -1):
+            if self._tag_stack[index][0] == tag:
+                closed = self._tag_stack[index:]
+                del self._tag_stack[index:]
+                self._ignored_depth -= sum(ignored for _, ignored in closed)
+                break
+        if tag == "p":
+            self._paragraph_depth = max(0, self._paragraph_depth - 1)
         elif tag == "title":
             self._in_title = False
 
@@ -47,6 +87,8 @@ class _ResearchHTMLParser(HTMLParser):
             self.title_parts.append(text)
         if not self._ignored_depth:
             self.text_parts.append(text)
+            if self._paragraph_depth:
+                self.paragraph_parts.append(text)
 
 
 class _SearchHTMLParser(HTMLParser):
@@ -95,38 +137,135 @@ class _SearchHTMLParser(HTMLParser):
 
 
 def web_search(query: str, limit: int = 5) -> list[dict[str, str]]:
-    """Search the public web with DuckDuckGo's HTML endpoint."""
+    """Search broadly, using Gemini grounding and public search fallbacks."""
     query = query.strip()
     if not query:
         return []
-    request = Request(
-        "https://html.duckduckgo.com/html/?" + urlencode({"q": query}),
-        headers={"User-Agent": "TripMateAI/1.0 (travel research)", "Accept": "text/html"},
-    )
+    result_limit = max(1, min(limit, 5))
+    failures: list[str] = []
+    if google_search_grounding_available():
+        try:
+            results = google_grounded_search(query, result_limit)
+            if results:
+                return results
+        except LocalModelUnavailable as error:
+            failures.append(str(error))
+
     try:
+        request = Request(
+            "https://html.duckduckgo.com/html/?" + urlencode({"q": query}),
+            headers={"User-Agent": "TripMateAI/1.0 (travel research)", "Accept": "text/html"},
+        )
         with urlopen(request, timeout=8.0) as response:
             html = response.read(1_000_000).decode("utf-8", errors="replace")
+        if "anomaly-modal" not in html.casefold():
+            parser = _SearchHTMLParser()
+            parser.feed(html)
+            results = []
+            seen_urls: set[str] = set()
+            for result in parser.results:
+                parsed = urlparse(result.get("url", ""))
+                if parsed.scheme != "https" or not parsed.netloc or parsed.netloc.endswith("duckduckgo.com"):
+                    continue
+                if result["url"] in seen_urls:
+                    continue
+                seen_urls.add(result["url"])
+                results.append({
+                    "title": result["title"][:300],
+                    "url": result["url"],
+                    "snippet": result.get("snippet", "")[:1000],
+                })
+                if len(results) >= result_limit:
+                    return results
+            if results:
+                return results
+        failures.append("DuckDuckGo returned no usable search results.")
     except (HTTPError, URLError, TimeoutError, OSError) as error:
-        raise RuntimeError(f"Web search is currently unavailable: {error}") from error
+        failures.append(f"DuckDuckGo search failed: {error}")
 
-    parser = _SearchHTMLParser()
-    parser.feed(html)
-    results = []
+    try:
+        results = _wikipedia_search(query, result_limit)
+    except RuntimeError as error:
+        failures.append(str(error))
+        raise RuntimeError("; ".join(failures)) from error
+    if not results and failures:
+        raise RuntimeError("; ".join(failures))
+    return results
+
+
+def _wikipedia_search(query: str, limit: int) -> list[dict[str, str]]:
+    """Use Wikipedia's public search API when general web search is unavailable."""
+    result_limit = max(1, min(limit, 5))
+    search_queries = []
+    if re.search(r"\b(?:food|foods|dish|dishes|cuisine|eat|eating|restaurant|restaurants)\b", query, re.I):
+        destination_terms = re.sub(
+            r"\b(?:about|best|famous|food|foods|dish|dishes|cuisine|eat|eating|"
+            r"for|in|local|popular|restaurant|restaurants|specialty|specialties|"
+            r"delicacies|regional|sweet|sweets|tell|the|traditional|what|where|with)\b",
+            " ",
+            query,
+            flags=re.I,
+        )
+        destination_terms = re.sub(r"\s+", " ", destination_terms).strip()
+        if destination_terms:
+            search_queries.append(f"{destination_terms} cuisine")
+    search_queries.append(query)
+
+    results: list[dict[str, str]] = []
     seen_urls: set[str] = set()
-    for result in parser.results:
-        parsed = urlparse(result.get("url", ""))
-        if parsed.scheme != "https" or not parsed.netloc or parsed.netloc.endswith("duckduckgo.com"):
+    errors = []
+    for search_query in dict.fromkeys(search_queries):
+        request = Request(
+            "https://en.wikipedia.org/w/api.php?" + urlencode({
+                "action": "query",
+                "list": "search",
+                "srsearch": search_query,
+                "srlimit": result_limit,
+                "format": "json",
+                "utf8": "1",
+            }),
+            headers={"User-Agent": "TripMateAI/1.0 (travel research)", "Accept": "application/json"},
+        )
+        try:
+            with urlopen(request, timeout=8.0) as response:
+                payload = json.loads(response.read(1_000_000).decode("utf-8"))
+        except (HTTPError, URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            errors.append(str(error))
             continue
-        if result["url"] in seen_urls:
+
+        query_data = payload.get("query", {}) if isinstance(payload, dict) else {}
+        search_results = query_data.get("search", []) if isinstance(query_data, dict) else []
+        if not isinstance(search_results, list):
             continue
-        seen_urls.add(result["url"])
-        results.append({
-            "title": result["title"][:300],
-            "url": result["url"],
-            "snippet": result.get("snippet", "")[:1000],
-        })
-        if len(results) >= max(1, min(limit, 5)):
+        for item in search_results:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title", "")).strip()
+            page_id = item.get("pageid")
+            if not title or not isinstance(page_id, int):
+                continue
+            url = f"https://en.wikipedia.org/?curid={page_id}"
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            snippet = unescape(re.sub(r"<[^>]+>", "", str(item.get("snippet", ""))))
+            results.append({
+                "title": title[:300],
+                "url": url,
+                "snippet": snippet[:1000],
+            })
+            if len(results) >= result_limit:
+                break
+        if len(results) >= result_limit:
             break
+    if errors and not results:
+        raise RuntimeError(f"Wikipedia search failed: {'; '.join(errors)}")
+    for item in results[:min(3, result_limit)]:
+        try:
+            page = extract_webpage(item["url"])
+        except (RuntimeError, ValueError):
+            continue
+        item["snippet"] = page["content"][:3000]
     return results
 
 
@@ -150,7 +289,8 @@ def extract_webpage(url: str) -> dict[str, str]:
 
     parser = _ResearchHTMLParser()
     parser.feed(html)
-    text = re.sub(r"\s+", " ", " ".join(parser.text_parts)).strip()
+    content_parts = parser.paragraph_parts or parser.text_parts
+    text = re.sub(r"\s+", " ", " ".join(content_parts)).strip()
     if not text:
         raise RuntimeError("The selected webpage did not contain readable text.")
     return {
@@ -237,6 +377,61 @@ def _geocode_name_matches(location: str, candidate: str) -> bool:
 
     requested_tokens = tokens(requested_name)
     return bool(requested_tokens) and requested_tokens.issubset(tokens(candidate))
+
+
+@lru_cache(maxsize=128)
+def resolve_destination(location: str) -> dict[str, Any] | None:
+    """Resolve a user-entered global place and its country from OpenStreetMap."""
+    global _last_nominatim_request
+    location = location.strip()
+    if not location:
+        return None
+    with _nominatim_lock:
+        delay = 1.0 - (time.monotonic() - _last_nominatim_request)
+        if delay > 0:
+            time.sleep(delay)
+        data = fetch_json(
+            "https://nominatim.openstreetmap.org/search?"
+            + urlencode({
+                "q": location,
+                "format": "jsonv2",
+                "addressdetails": 1,
+                "limit": 1,
+            }),
+            timeout=8.0,
+        )
+        _last_nominatim_request = time.monotonic()
+    if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+        return None
+    result = data[0]
+    address = result.get("address")
+    if not isinstance(address, dict):
+        return None
+    candidate_name = " ".join((
+        str(result.get("name", "")),
+        str(result.get("display_name", "")),
+    ))
+    country = str(address.get("country", "")).strip()
+    country_code = str(address.get("country_code", "")).strip().lower()
+    if (
+        not country
+        or not country_code
+        or not _geocode_name_matches(location, candidate_name)
+    ):
+        return None
+    try:
+        latitude = float(result["lat"])
+        longitude = float(result["lon"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    name = str(result.get("name") or location.split(",", 1)[0]).strip()
+    return {
+        "name": name,
+        "country": country,
+        "country_code": country_code,
+        "lat": latitude,
+        "lon": longitude,
+    }
 
 
 @lru_cache(maxsize=128)
@@ -380,13 +575,23 @@ def calculate_road_route(
     geocoded_waypoints = []
     unmapped_waypoints = []
     for waypoint in waypoints or []:
-        location = f"{waypoint}, {destination}"
+        location = waypoint
         coordinates = _openstreetmap_geocode(
             location,
             country_code=country_code,
             country_name=country_name,
             focus=end,
         )
+        destination_prefix = destination.casefold() + " "
+        if coordinates is None and waypoint.casefold().startswith(destination_prefix):
+            local_name = waypoint[len(destination):].strip(" ,")
+            if local_name:
+                coordinates = _openstreetmap_geocode(
+                    local_name,
+                    country_code=country_code,
+                    country_name=country_name,
+                    focus=end,
+                )
         if coordinates is None:
             unmapped_waypoints.append(waypoint)
             continue
@@ -542,6 +747,85 @@ def wikipedia_page_research(title: str) -> dict[str, Any] | None:
         "image_url": data.get("thumbnail", {}).get("source"),
         "source": "Wikipedia",
     }
+
+
+@lru_cache(maxsize=128)
+def wikipedia_nearby_research(
+    destination: str, latitude: float, longitude: float,
+) -> list[dict[str, Any]]:
+    """Find nearby Wikipedia landmarks for destinations without a curated route."""
+    data = fetch_json(
+        "https://en.wikipedia.org/w/api.php?" + urlencode({
+            "action": "query",
+            "generator": "geosearch",
+            "ggscoord": f"{latitude}|{longitude}",
+            "ggsradius": 10000,
+            "ggslimit": 50,
+            "prop": "coordinates|pageimages|extracts",
+            "piprop": "thumbnail",
+            "pithumbsize": 500,
+            "exintro": 1,
+            "explaintext": 1,
+            "format": "json",
+        }),
+        timeout=8.0,
+    )
+    pages = data.get("query", {}).get("pages", {}) if isinstance(data, dict) else {}
+    if not isinstance(pages, dict):
+        return []
+    landmark_terms = {
+        "attraction", "beach", "bridge", "castle", "cathedral", "church",
+        "crossing", "fort", "garden", "gallery", "historic", "landmark",
+        "market", "monastery", "monument", "mosque", "museum", "park",
+        "palace", "temple", "tower", "viewpoint", "waterfall", "zoo",
+    }
+    results = []
+    seen_titles: set[str] = set()
+    for page in pages.values():
+        if not isinstance(page, dict):
+            continue
+        title = str(page.get("title", "")).strip()
+        summary = str(page.get("extract", "")).strip()
+        if (
+            not title or not summary or title.casefold() == destination.casefold()
+            or title.casefold() in seen_titles
+            or "disambiguation" in summary.casefold()
+        ):
+            continue
+        coordinates = page.get("coordinates")
+        if not isinstance(coordinates, list) or not coordinates:
+            continue
+        try:
+            point = (
+                float(coordinates[0]["lat"]),
+                float(coordinates[0]["lon"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+        distance = _distance_km((latitude, longitude), point)
+        if distance > 10:
+            continue
+        terms = set(re.findall(
+            r"[a-z]+",
+            f"{title} {summary}".casefold(),
+        ))
+        if not landmark_terms.intersection(terms):
+            continue
+        thumbnail = page.get("thumbnail")
+        seen_titles.add(title.casefold())
+        results.append({
+            "name": title,
+            "summary": summary,
+            "image_url": thumbnail.get("source") if isinstance(thumbnail, dict) else None,
+            "source": {
+                "name": "Wikipedia",
+                "url": "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_")),
+            },
+            "lat": point[0],
+            "lon": point[1],
+            "distance_km": round(distance, 1),
+        })
+    return sorted(results, key=lambda item: item["distance_km"])
 
 
 # Starter route catalog for the university project's Bangladesh-first scope.
@@ -898,45 +1182,82 @@ def build_daily_vehicle_guidance(destination: str, area: str) -> dict[str, str]:
     }
 
 
-def destination_days(destination: str, days: int, budget: float, currency: str, visited_places: list[str] | None = None, fetch_images: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def destination_days(
+    destination: str, days: int, budget: float, currency: str,
+    visited_places: list[str] | None = None, fetch_images: bool = True,
+    latitude: float | None = None, longitude: float | None = None,
+    country_name: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Create neighborhood-based sightseeing routes and budget-aware hotel searches."""
     normalized_destination = "Chattogram" if destination.casefold() in {"chittagong", "chittagong city"} else destination
     routes = next((value for name, value in DESTINATION_DAY_ROUTES.items() if name.casefold() == normalized_destination.casefold()), None)
+    if routes is None and latitude is not None and longitude is not None:
+        nearby_places = wikipedia_nearby_research(
+            normalized_destination, float(latitude), float(longitude),
+        )
+        routes = [
+            {
+                "area": f"Nearby sights in {normalized_destination}",
+                "places": nearby_places[index:index + 3],
+            }
+            for index in range(0, len(nearby_places), 3)
+        ]
     if routes is None:
         return [], []
 
     daily_routes = []
     visited = {place.strip().casefold() for place in (visited_places or []) if place.strip()}
+
+    def is_unvisited(place: str | dict[str, Any]) -> bool:
+        name = str(place.get("name", "") if isinstance(place, dict) else place).casefold()
+        return not any(
+            visited_place == name
+            or (len(visited_place) >= 5 and visited_place in name)
+            for visited_place in visited
+        )
+
     remaining_routes = []
     for route in routes:
-        fresh_places = [
-            place for place in route["places"]
-            if not any(
-                visited_place == place.casefold() or
-                (len(visited_place) >= 5 and visited_place in place.casefold())
-                for visited_place in visited
-            )
-        ]
+        fresh_places = [place for place in route["places"] if is_unvisited(place)]
         if fresh_places:
             remaining_routes.append({"area": route["area"], "places": fresh_places})
     image_routes = remaining_routes[:min(days, len(remaining_routes))]
     for day_number, route in enumerate(image_routes, 1):
         attractions = []
-        for index, place_name in enumerate(route["places"]):
+        for index, place in enumerate(route["places"]):
+            dynamic_place = place if isinstance(place, dict) else None
+            place_name = str(dynamic_place["name"] if dynamic_place else place)
             # Fetch an image for the lead stop on each route; keep the request bounded.
-            research = wikipedia_page_research(place_name) if index == 0 and fetch_images else None
+            research = dynamic_place or (
+                wikipedia_page_research(place_name)
+                if index == 0 and fetch_images else None
+            )
+            source = research.get("source") if research else None
+            if research and not isinstance(source, dict):
+                source = {"name": source or "Wikipedia", "url": research.get("url", "")}
             attractions.append({
                 "name": place_name,
                 "area": route["area"],
                 "summary": research["summary"] if research else "Add this nearby stop to the same neighborhood visit; confirm current opening times before you go.",
                 "image_url": research.get("image_url") if research else None,
-                "source": {"name": research["source"], "url": research["url"]} if research else None,
+                "source": source,
+                "lat": research.get("lat") if dynamic_place else None,
+                "lon": research.get("lon") if dynamic_place else None,
             })
+        if country_name and country_name.casefold() != "bangladesh":
+            daily_transport = {
+                "vehicle": "Walk, local public transit, or taxi/ride-hailing",
+                "guidance": "Choose a suitable mode for each distance and confirm current local fares and service.",
+            }
+        else:
+            daily_transport = build_daily_vehicle_guidance(
+                normalized_destination, route["area"],
+            )
         daily_routes.append({
             "day": day_number,
             "area": route["area"],
             "stops": attractions,
-            "transport": build_daily_vehicle_guidance(normalized_destination, route["area"]),
+            "transport": daily_transport,
         })
 
     for day_number in range(len(daily_routes) + 1, days + 1):
@@ -949,7 +1270,14 @@ def destination_days(destination: str, days: int, budget: float, currency: str, 
                 "summary": "Keep this day flexible for rest, weather, traffic, shopping, a new neighborhood, or a place you want to revisit.",
                 "image_url": None, "source": None,
             }],
-            "transport": build_daily_vehicle_guidance(normalized_destination, flexible_area),
+            "transport": (
+                {
+                    "vehicle": "Walk, local public transit, or taxi/ride-hailing",
+                    "guidance": "Choose a suitable mode for each distance and confirm current local fares and service.",
+                }
+                if country_name and country_name.casefold() != "bangladesh"
+                else build_daily_vehicle_guidance(normalized_destination, flexible_area)
+            ),
         })
 
     # Allocate a planning target from the user's total budget. These are not hotel quotes.
@@ -961,7 +1289,10 @@ def destination_days(destination: str, days: int, budget: float, currency: str, 
         "Saint Martin's Island": [("Island village", "guesthouses on Saint Martin's Island Bangladesh")],
     }
     destination = normalized_destination
-    areas = areas_by_destination.get(destination, [("Near your route", f"budget hotels in {destination}")])
+    hotel_query = f"budget hotels in {destination}" + (
+        f", {country_name}" if country_name and country_name.casefold() not in destination.casefold() else ""
+    )
+    areas = areas_by_destination.get(destination, [("Near your route", hotel_query)])
     hotels = [{
         "area": area,
         "nightly_budget": nightly_target,

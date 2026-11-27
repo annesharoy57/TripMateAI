@@ -20,6 +20,7 @@ from app.main import (
     finalize_transport_estimates,
 )
 from app.conversation import answer_travel_question, classify_travel_question
+from app.decision_engine import estimate_trip_breakdown, estimate_trip_cost
 from app.research import (
     _openstreetmap_geocode,
     build_vehicle_route,
@@ -109,6 +110,121 @@ class TripPlanningTests(unittest.TestCase):
         self.assertEqual(fare["status"], "estimated_range")
         self.assertIn("not verified", fare["basis"])
 
+    def test_cost_estimate_includes_every_budget_category_and_matches_ranker_total(self):
+        destination = next(place for place in DESTINATIONS if place["name"] == "Sylhet")
+        breakdown = estimate_trip_breakdown(destination, 2, 1, "balanced")
+
+        self.assertEqual(
+            set(breakdown),
+            {"transport", "accommodation", "food", "activities", "local_travel", "contingency"},
+        )
+        self.assertEqual(sum(breakdown.values()), estimate_trip_cost(destination, 2, 1, "balanced"))
+        self.assertEqual(estimate_trip_cost(destination, 2, 1, "balanced"), 7400)
+
+    def test_itinerary_reports_over_budget_using_the_complete_breakdown(self):
+        request = TripRequest(**trip_payload(budget=7000, duration_days=2))
+        destination = next(place for place in DESTINATIONS if place["name"] == "Sylhet")
+        route_guidance = {
+            "best_vehicle": "Intercity coach",
+            "legs": [],
+            "transport_estimate": {"status": "unavailable"},
+            "local_transport_estimate": {"status": "unavailable"},
+            "total_transport_estimate": {"status": "unavailable"},
+        }
+
+        itinerary, details = build_itinerary(
+            request, destination, None, None, route_guidance=route_guidance,
+        )
+
+        self.assertEqual(details["estimated_total"], 7400)
+        self.assertFalse(details["within_budget"])
+        self.assertEqual(
+            round(sum(details["budget_breakdown"].values()), 2),
+            details["estimated_total"],
+        )
+        self.assertEqual(details["cost_estimate_status"], "partial")
+        self.assertIn("Budget fit: cannot be confirmed", itinerary)
+
+    def test_transport_intent_understands_how_to_go_to_a_destination(self):
+        self.assertEqual(classify_travel_question("How can I go to Dhaka?"), "transport")
+        self.assertEqual(
+            classify_travel_question("Estimate accommodation, food, and local transportation"),
+            "cost_estimate",
+        )
+
+    def test_transport_answer_uses_destination_and_origin_from_route_question(self):
+        road_route = {
+            "distance_km": 100,
+            "origin": None,
+            "route_url": None,
+        }
+        with (
+            patch("app.conversation.build_vehicle_route", return_value={
+                "best_vehicle": "Intercity coach",
+            }) as build_route,
+            patch("app.conversation.calculate_road_route", return_value=road_route),
+        ):
+            answer, _ = answer_travel_question(
+                "transport",
+                {"name": "Dhaka", "scope": "local", "country": "Bangladesh"},
+                {"departure_city": "Chattogram", "travelers": 1, "travel_scope": "local"},
+                [],
+                [],
+                message="How can I go to Dhaka?",
+            )
+
+        self.assertIn("From Chattogram to Dhaka", answer)
+        self.assertIn("Estimated return fare range", answer)
+        build_route.assert_called_once_with("Chattogram", "Dhaka", international=False)
+
+    def test_chat_answers_how_to_go_questions_with_a_route(self):
+        request = ChatRequest(
+            message="How can I go to Dhaka?",
+            trip=TripRequest(**trip_payload(departure_city="Chattogram")),
+        )
+        with (
+            patch("app.conversation.build_vehicle_route", return_value={
+                "best_vehicle": "Intercity coach",
+                "legs": [],
+                "alternatives": [],
+            }),
+            patch("app.conversation.calculate_road_route", return_value={
+                "distance_km": 100,
+                "origin": None,
+                "route_url": None,
+            }),
+            patch("app.main.wikipedia_research", return_value=None),
+        ):
+            result = chat_with_tripmate(request)
+
+        self.assertIn("From Chattogram to Dhaka", result["reply"])
+        self.assertIn("Estimated return fare range", result["reply"])
+        self.assertEqual(result["trip"]["destination"], "Dhaka")
+        self.assertEqual(result["agent_status"], "tripmate_tools")
+
+    def test_reverse_transport_route_uses_the_named_intercity_fare(self):
+        with (
+            patch("app.conversation.build_vehicle_route", return_value={
+                "best_vehicle": "Intercity coach",
+            }),
+            patch("app.conversation.calculate_road_route", return_value={
+                "distance_km": 100,
+                "origin": None,
+                "route_url": None,
+            }),
+        ):
+            answer, _ = answer_travel_question(
+                "transport",
+                {"name": "Dhaka", "scope": "local", "country": "Bangladesh"},
+                {"departure_city": "Dhaka", "travelers": 1, "travel_scope": "local"},
+                [],
+                [],
+                message="How can I go to Dhaka from Chattogram by bus?",
+            )
+
+        self.assertIn("From Chattogram to Dhaka", answer)
+        self.assertIn("Estimated one-way fare range: BDT 300–600", answer)
+
     def test_local_fare_range_is_vehicle_cost_not_per_person(self):
         fare = estimate_transport_cost("cng", 10, travelers=4)
 
@@ -167,6 +283,29 @@ class TripPlanningTests(unittest.TestCase):
         self.assertEqual(route["local_transport_estimate"]["status"], "unavailable")
         self.assertEqual(route["total_transport_estimate"]["status"], "partial")
 
+    def test_partial_local_transport_is_included_in_budget_breakdown(self):
+        request = TripRequest(**trip_payload(destination="Sylhet"))
+        destination = next(place for place in DESTINATIONS if place["name"] == "Sylhet")
+        route = {
+            "best_vehicle": "Intercity coach",
+            "legs": [],
+            "transport_estimate": {
+                "minimum": 500, "maximum": 800, "status": "estimated_range",
+            },
+            "local_transport_estimate": {
+                "minimum": 800, "maximum": 1200, "status": "partial",
+            },
+            "total_transport_estimate": {
+                "minimum": 1300, "maximum": 2000, "status": "partial",
+            },
+        }
+
+        _, details = build_itinerary(
+            request, destination, None, None, [], route,
+        )
+
+        self.assertEqual(details["budget_breakdown"]["local_travel"], 1000)
+
     def test_custom_destinations_do_not_inherit_dhaka_coordinates(self):
         request = TripRequest(**trip_payload(destination="Atlantis"))
 
@@ -181,6 +320,59 @@ class TripPlanningTests(unittest.TestCase):
         route_lookup.assert_not_called()
         self.assertEqual(route["road_route"]["status"], "destination_not_confirmed")
         self.assertEqual(route["transport_estimate"]["status"], "distance_unavailable")
+
+    def test_custom_global_destination_builds_a_researched_plan_without_inventing_fares(self):
+        destination = {
+            "name": "Paris", "country": "France", "country_code": "fr",
+            "lat": 48.8566, "lon": 2.3522,
+        }
+        origin = {
+            "name": "Dhaka", "country": "Bangladesh", "country_code": "bd",
+            "lat": 23.8103, "lon": 90.4125,
+        }
+        nearby_places = [
+            {
+                "name": "Eiffel Tower", "summary": "A landmark tower in Paris.",
+                "image_url": None, "source": {
+                    "name": "Wikipedia", "url": "https://en.wikipedia.org/wiki/Eiffel_Tower",
+                }, "lat": 48.8584, "lon": 2.2945, "distance_km": 4.0,
+            },
+            {
+                "name": "Louvre Museum", "summary": "An art museum in Paris.",
+                "image_url": None, "source": {
+                    "name": "Wikipedia", "url": "https://en.wikipedia.org/wiki/Louvre",
+                }, "lat": 48.8606, "lon": 2.3376, "distance_km": 2.0,
+            },
+            {
+                "name": "Arc de Triomphe", "summary": "A monument in Paris.",
+                "image_url": None, "source": {
+                    "name": "Wikipedia", "url": "https://en.wikipedia.org/wiki/Arc_de_Triomphe",
+                }, "lat": 48.8738, "lon": 2.2950, "distance_km": 5.0,
+            },
+        ]
+        request = TripRequest(**trip_payload(
+            destination="Paris, France",
+            duration_days=2,
+            budget=100000,
+        ))
+        with (
+            patch("app.main.resolve_destination", side_effect=[destination, origin]),
+            patch("app.main.wikipedia_research", return_value=None),
+            patch("app.main.get_weather", return_value=None),
+            patch("app.research.wikipedia_nearby_research", return_value=nearby_places),
+            patch("app.main.calculate_road_route", return_value=road_route_payload()),
+        ):
+            result = plan_trip(request)
+
+        self.assertEqual(result["details"]["country"], "France")
+        self.assertEqual(
+            [stop["name"] for stop in result["daily_plan"][0]["stops"]],
+            ["Eiffel Tower", "Louvre Museum", "Arc de Triomphe"],
+        )
+        self.assertEqual(result["route_guidance"]["total_transport_estimate"]["status"], "unavailable")
+        self.assertIn("not priced; excluded", result["itinerary"])
+        self.assertIn("cannot be confirmed", result["itinerary"].casefold())
+        self.assertEqual(result["details"]["cost_estimate_status"], "partial")
 
     def test_weather_module_skips_destinations_without_coordinates(self):
         with patch("app.weather.fetch_json") as fetch:
@@ -236,6 +428,29 @@ class TripPlanningTests(unittest.TestCase):
         discovery.assert_not_called()
         self.assertEqual(result["reply"], "A passport is an official travel document.")
         self.assertEqual(result["trip"]["destination"], "Sylhet")
+
+    def test_chat_does_not_reuse_another_destinations_history_or_suggestions(self):
+        request = ChatRequest(
+            message="Tell me about food.",
+            trip=TripRequest(**trip_payload(destination="Kuakata")),
+            history=[
+                {"role": "user", "content": "Which architectural details are distinctive?"},
+                {"role": "assistant", "content": "Goaldi Mosque has three mihrabs."},
+            ],
+        )
+        options = {"within_budget": [], "stretch": []}
+        with (
+            patch("app.main.discover_destinations", return_value=options),
+            patch("app.main.generate_reply", return_value={
+                "reply": "Kuakata is known for coastal food.",
+                "sources": [], "status": "local_model",
+            }) as local_agent,
+        ):
+            result = chat_with_tripmate(request)
+
+        used_history = local_agent.call_args.args[3]
+        self.assertFalse(any("goaldi" in item["content"].casefold() for item in used_history))
+        self.assertFalse(any("goaldi" in question.casefold() for question in result["suggested_questions"]))
 
     def test_named_destination_question_gets_a_concise_sourced_answer_without_model(self):
         request = ChatRequest(
@@ -296,6 +511,65 @@ class TripPlanningTests(unittest.TestCase):
         self.assertIn("BDT 17,155", result["reply"])
         self.assertIn("transport (BDT 3,520)", result["reply"])
         self.assertEqual(result["agent_status"], "tripmate_tools")
+
+    def test_combined_cost_question_answers_all_requested_categories_for_two(self):
+        request = ChatRequest(
+            message="Can you estimate the total transportation, food, and entry costs for both of us",
+            trip=TripRequest(**trip_payload(destination="Sonargaon")),
+            plan_estimate={
+                "destination": "Sonargaon", "budget": 20000, "currency": "BDT",
+                "estimated_total": 3000, "budget_difference": 17000,
+                "within_budget": True,
+                "breakdown": {
+                    "transport": 1200, "accommodation": 0, "food": 800,
+                    "activities": 500, "local_travel": 200, "contingency": 300,
+                },
+            },
+        )
+        with (
+            patch("app.main.discover_destinations") as discovery,
+            patch("app.main.wikipedia_research") as wiki,
+            patch("app.main.generate_reply") as local_agent,
+        ):
+            result = chat_with_tripmate(request)
+
+        self.assertEqual(classify_travel_question(request.message), "cost_estimate")
+        self.assertIn("Intercity Transportation", result["reply"])
+        self.assertIn("Accommodation", result["reply"])
+        self.assertIn("Food", result["reply"])
+        self.assertIn("Attractions and entry/activity allowance", result["reply"])
+        self.assertIn("Local transportation", result["reply"])
+        self.assertIn("Contingency reserve", result["reply"])
+        self.assertIn("Estimated total for the trip: BDT 6,000", result["reply"])
+        self.assertEqual(result["answer_media"], [])
+        self.assertEqual(result["answer_sources"], [])
+        discovery.assert_not_called()
+        wiki.assert_not_called()
+        local_agent.assert_not_called()
+
+    def test_cost_question_with_food_is_not_misclassified_as_food(self):
+        self.assertEqual(
+            classify_travel_question("Estimate transportation, food, and entry costs"),
+            "cost_estimate",
+        )
+
+    def test_cost_question_estimates_from_catalog_when_plan_estimate_missing(self):
+        request = ChatRequest(
+            message="Can you estimate transportation, food, and entry costs for both of us?",
+            trip=TripRequest(**trip_payload(destination="Sonargaon")),
+        )
+        with (
+            patch("app.main.wikipedia_research") as wiki,
+            patch("app.main.generate_reply") as local_agent,
+        ):
+            result = chat_with_tripmate(request)
+
+        self.assertIn("Estimated costs for 2 people", result["reply"])
+        self.assertIn("Estimated total: BDT 8,300–12,500", result["reply"])
+        self.assertIn("not verified live prices", result["reply"])
+        self.assertEqual(result["answer_media"], [])
+        wiki.assert_not_called()
+        local_agent.assert_not_called()
 
     def test_foreign_currency_budget_and_estimates_use_the_same_rate(self):
         request = TripRequest(**trip_payload(
@@ -373,6 +647,30 @@ class TripPlanningTests(unittest.TestCase):
         self.assertEqual(result["trip"]["interests"], ["nature", "beach"])
         self.assertEqual(classify_travel_question("সিলেটে কী খাবার পাওয়া যায়?"), "food")
         self.assertIsNone(classify_travel_question("আমার বাসা কোথায়?"))
+
+    def test_food_question_without_curated_guide_uses_ai_research(self):
+        request = ChatRequest(
+            message="Tell me about food.",
+            trip=TripRequest(**trip_payload(destination="Rajshahi")),
+        )
+        answer = {
+            "reply": "Rajshahi is known for kalai roti and kachagolla sweets.",
+            "sources": [{
+                "name": "Rajshahi regional foods",
+                "url": "https://example.org/rajshahi-food",
+            }],
+            "status": "local_model",
+        }
+        with (
+            patch("app.main.wikipedia_research", return_value=None),
+            patch("app.main.get_knowledge_base"),
+            patch("app.main.generate_reply", return_value=answer) as local_agent,
+        ):
+            result = chat_with_tripmate(request)
+
+        self.assertEqual(result["reply"], answer["reply"])
+        self.assertEqual(result["agent_status"], "local_model")
+        local_agent.assert_called_once()
 
     def test_short_follow_up_reuses_the_previous_travel_intent(self):
         request = ChatRequest(
@@ -469,7 +767,7 @@ class TripPlanningTests(unittest.TestCase):
         self.assertIn("CNG auto-rickshaw", itinerary)
         self.assertIn("shared or reserved cng auto-rickshaw/jeep", itinerary.lower())
 
-    def test_plan_response_includes_route_links_and_low_budget_warning(self):
+    def test_plan_response_with_unpriced_fares_does_not_claim_budget_fit(self):
         request = TripRequest(**trip_payload(budget=1000, destination="Sylhet"))
         with (
             patch("app.main.wikipedia_research", return_value=None),
@@ -480,7 +778,9 @@ class TripPlanningTests(unittest.TestCase):
             result = plan_trip(request)
 
         self.assertIn("route_url", result["route_guidance"])
-        self.assertTrue(result["budget_warning"].startswith("Your budget is too low"))
+        self.assertIsNone(result["budget_warning"])
+        self.assertEqual(result["details"]["cost_estimate_status"], "partial")
+        self.assertIn("could not verify every transport fare", result["message"])
         self.assertEqual(result["details"]["travelers"], 1)
 
     @patch.dict(os.environ, {"OPENROUTESERVICE_API_KEY": "test-key"})
@@ -582,6 +882,44 @@ class TripPlanningTests(unittest.TestCase):
         self.assertEqual(route["segments"][1]["from"], "Verified stop")
         self.assertIsNotNone(route["origin"])
         self.assertIsNotNone(route["destination"])
+
+    @patch.dict(os.environ, {"OPENROUTESERVICE_API_KEY": ""})
+    @patch("app.research._openstreetmap_geocode", side_effect=[
+        (21.8167, 90.1167), None, (21.82, 90.12),
+    ])
+    @patch("app.research.urlopen")
+    def test_prefixed_local_waypoint_retries_without_destination_name(
+        self, mocked_urlopen, geocode,
+    ):
+        mocked_urlopen.return_value.__enter__.return_value.read.return_value = json.dumps({
+            "routes": [{
+                "distance": 10000,
+                "duration": 1200,
+                "geometry": {
+                    "type": "LineString",
+                    "coordinates": [
+                        [90.1167, 21.8167], [90.12, 21.82], [90.1167, 21.8167],
+                    ],
+                },
+                "legs": [
+                    {"distance": 5000, "duration": 600},
+                    {"distance": 5000, "duration": 600},
+                ],
+            }],
+        }).encode("utf-8")
+
+        route = calculate_road_route(
+            "Kuakata", "Kuakata", 21.8167, 90.1167,
+            waypoints=["Kuakata Buddhist Temple"],
+            country_code="bd",
+            country_name="Bangladesh",
+        )
+
+        self.assertEqual(route["status"], "ready")
+        self.assertEqual(
+            [call.args[0] for call in geocode.call_args_list],
+            ["Kuakata", "Kuakata Buddhist Temple", "Buddhist Temple"],
+        )
 
     @patch.dict(os.environ, {"OPENROUTESERVICE_API_KEY": ""})
     @patch("app.research._openstreetmap_geocode", return_value=(23.8, 90.4))

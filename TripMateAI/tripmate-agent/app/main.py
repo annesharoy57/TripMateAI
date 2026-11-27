@@ -1,7 +1,6 @@
 import re
 import threading
 from datetime import date, timedelta
-from functools import lru_cache
 from typing import Any, Literal
 from urllib.parse import urlencode
 
@@ -9,14 +8,20 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.decision_engine import estimate_trip_cost, rank_destinations, split_recommendations
-from app.conversation import answer_travel_question, classify_travel_question, generate_reply
+from app.decision_engine import (
+    estimate_trip_breakdown, estimate_trip_cost, rank_destinations,
+    split_recommendations,
+)
+from app.conversation import (
+    answer_travel_question, classify_travel_question, generate_reply,
+    filter_conversation_history, is_destination_information_question,
+)
 from app.knowledge_base import LocalKnowledgeBase, destination_alias, knowledge_paths
 from app.local_model import model_status
 from app.research import (
     DESTINATION_DAY_ROUTES, build_vehicle_route, calculate_road_route,
     currency_to_bdt_rate, destination_days, wikipedia_page_research,
-    wikipedia_research,
+    resolve_destination, wikipedia_research,
 )
 from app.transport import estimate_transport_cost, select_vehicle_type
 from app.weather import get_destination_forecast as get_weather
@@ -50,25 +55,36 @@ DESTINATIONS: list[dict[str, Any]] = [
     {"name": "Mahasthangarh", "country": "Bangladesh", "scope": "local", "tags": ["history", "heritage", "archaeology", "culture"], "daily_cost": 2500, "travel_cost": 3800, "lat": 24.9617, "lon": 89.3400, "summary": "Ancient archaeological remains near Bogura."},
     {"name": "Rajshahi", "country": "Bangladesh", "scope": "local", "tags": ["history", "culture", "food", "museum", "heritage"], "daily_cost": 2600, "travel_cost": 3500, "lat": 24.3636, "lon": 88.6241, "summary": "A riverside city with museums, heritage sites, and local food."},
     {"name": "Dhaka", "country": "Bangladesh", "scope": "local", "tags": ["history", "culture", "food", "museum", "architecture"], "daily_cost": 2200, "travel_cost": 500, "lat": 23.8103, "lon": 90.4125, "summary": "Museums, historic sites, food, and city culture."},
-    {"name": "Kathmandu", "country": "Nepal", "scope": "international", "tags": ["mountain", "history", "culture", "hiking", "photography"], "daily_cost": 4500, "travel_cost": 18000, "lat": 27.7172, "lon": 85.3240, "summary": "Historic squares, temples, and Himalayan culture."},
-    {"name": "Thimphu", "country": "Bhutan", "scope": "international", "tags": ["mountain", "nature", "culture", "temple", "photography"], "daily_cost": 7500, "travel_cost": 35000, "lat": 27.4728, "lon": 89.6390, "summary": "A Himalayan capital with monasteries, markets, and mountain scenery."},
-    {"name": "Tokyo", "country": "Japan", "scope": "international", "tags": ["city", "culture", "food", "history", "shopping", "photography"], "daily_cost": 12000, "travel_cost": 80000, "lat": 35.6762, "lon": 139.6503, "summary": "A large city with historic temples, neighborhoods, food, and modern attractions."},
-    {"name": "Kolkata", "country": "India", "scope": "international", "tags": ["history", "culture", "food", "museum", "architecture"], "daily_cost": 4000, "travel_cost": 10000, "lat": 22.5726, "lon": 88.3639, "summary": "Museums, colonial-era architecture, markets, and food."},
-    {"name": "Bangkok", "country": "Thailand", "scope": "international", "tags": ["food", "culture", "shopping", "temple", "city"], "daily_cost": 6500, "travel_cost": 30000, "lat": 13.7563, "lon": 100.5018, "summary": "Temples, markets, street food, and city experiences."},
+    {"name": "Kathmandu", "country": "Nepal", "country_code": "np", "scope": "international", "tags": ["mountain", "history", "culture", "hiking", "photography"], "daily_cost": 4500, "travel_cost": 18000, "lat": 27.7172, "lon": 85.3240, "summary": "Historic squares, temples, and Himalayan culture."},
+    {"name": "Thimphu", "country": "Bhutan", "country_code": "bt", "scope": "international", "tags": ["mountain", "nature", "culture", "temple", "photography"], "daily_cost": 7500, "travel_cost": 35000, "lat": 27.4728, "lon": 89.6390, "summary": "A Himalayan capital with monasteries, markets, and mountain scenery."},
+    {"name": "Tokyo", "country": "Japan", "country_code": "jp", "scope": "international", "tags": ["city", "culture", "food", "history", "shopping", "photography"], "daily_cost": 12000, "travel_cost": 80000, "lat": 35.6762, "lon": 139.6503, "summary": "A large city with historic temples, neighborhoods, food, and modern attractions."},
+    {"name": "Kolkata", "country": "India", "country_code": "in", "scope": "international", "tags": ["history", "culture", "food", "museum", "architecture"], "daily_cost": 4000, "travel_cost": 10000, "lat": 22.5726, "lon": 88.3639, "summary": "Museums, colonial-era architecture, markets, and food."},
+    {"name": "Bangkok", "country": "Thailand", "country_code": "th", "scope": "international", "tags": ["food", "culture", "shopping", "temple", "city"], "daily_cost": 6500, "travel_cost": 30000, "lat": 13.7563, "lon": 100.5018, "summary": "Temples, markets, street food, and city experiences."},
 ]
 
 
 _knowledge_base_lock = threading.Lock()
+_knowledge_base_instance: LocalKnowledgeBase | None = None
+_knowledge_file_signature: tuple[tuple[str, int, int], ...] | None = None
 
 
-@lru_cache(maxsize=1)
 def get_knowledge_base() -> LocalKnowledgeBase:
+    global _knowledge_base_instance, _knowledge_file_signature
     with _knowledge_base_lock:
         database_path, knowledge_dir = knowledge_paths()
-        knowledge_base = LocalKnowledgeBase(database_path, knowledge_dir)
-        knowledge_base.index_catalog(DESTINATIONS, DESTINATION_DAY_ROUTES)
-        knowledge_base.ingest_directory()
-        return knowledge_base
+        if _knowledge_base_instance is None:
+            _knowledge_base_instance = LocalKnowledgeBase(database_path, knowledge_dir)
+            _knowledge_base_instance.index_catalog(DESTINATIONS, DESTINATION_DAY_ROUTES)
+        signature = tuple(
+            (path.relative_to(knowledge_dir).as_posix(), path.stat().st_mtime_ns, path.stat().st_size)
+            for path in sorted(knowledge_dir.rglob("*"))
+            if path.is_file() and path.suffix.casefold() in {".md", ".txt"}
+            and path.name.casefold() != "readme.md"
+        ) if knowledge_dir.exists() else ()
+        if signature != _knowledge_file_signature:
+            _knowledge_base_instance.ingest_directory()
+            _knowledge_file_signature = signature
+        return _knowledge_base_instance
 
 
 class TripRequest(BaseModel):
@@ -79,7 +95,7 @@ class TripRequest(BaseModel):
     start_date: str = Field(description="Trip start date in YYYY-MM-DD format")
     travel_scope: str = "anywhere"
     interests: list[str] = Field(default_factory=list)
-    destination: str | None = None
+    destination: str | None = Field(default=None, max_length=150)
     travelers: int = Field(default=1, ge=1, le=100)
     trip_type: Literal["single", "group"] = "single"
     contribution_per_person: float | None = Field(default=None, gt=0)
@@ -133,6 +149,8 @@ class PlanEstimate(BaseModel):
     budget_difference: float
     within_budget: bool
     breakdown: PlanBudgetBreakdown
+    cost_estimate_status: Literal["estimated", "partial"] = "estimated"
+    unpriced_categories: list[str] = Field(default_factory=list)
 
 
 class ChatRequest(BaseModel):
@@ -196,12 +214,42 @@ def get_currency_rate(currency: str) -> dict[str, Any]:
         ) from error
 
 
+def _unpriced_fare(
+    vehicle: str, distance_km: float | None, *, return_trip: bool = False,
+) -> dict[str, Any]:
+    return {
+        "vehicle_type": "unpriced",
+        "vehicle": vehicle,
+        "currency": None,
+        "minimum": None,
+        "maximum": None,
+        "distance_km": distance_km,
+        "return_trip": return_trip,
+        "status": "fare_unavailable",
+        "basis": (
+            "TripMate's fare ranges are Bangladesh-specific. No country-specific "
+            "fare quote is available for this route."
+        ),
+    }
+
+
 def build_route_guidance(
     request: TripRequest, destination: dict[str, Any], estimated_total: float,
 ) -> dict[str, Any]:
     origin = request.departure_city.strip()
     name = destination["name"]
-    is_international = destination.get("scope") == "international"
+    route_country = destination.get("country")
+    destination_country_code = destination.get("country_code")
+    same_country = False
+    if destination.get("scope") == "international" and destination_country_code:
+        origin_place = resolve_destination(origin)
+        same_country = bool(
+            origin_place
+            and origin_place.get("country_code") == destination_country_code
+        )
+    is_international = (
+        destination.get("scope") == "international" and not same_country
+    )
     destination_unconfirmed = destination.get("scope") == "unknown"
     if destination_unconfirmed:
         vehicle_route = {
@@ -243,20 +291,40 @@ def build_route_guidance(
             "note": "Driving distance is not applicable to this international flight itinerary.",
         }
     else:
-        vehicle_route = build_vehicle_route(origin, name)
-        route_country = destination.get("country")
+        if route_country == "Bangladesh":
+            vehicle_route = build_vehicle_route(origin, name)
+        else:
+            vehicle_route = {
+                "best_vehicle": "Local or intercity public transport; taxi/ride-hailing where appropriate",
+                "legs": [{
+                    "from": origin,
+                    "to": name,
+                    "vehicle": "Check local and intercity public transport or a licensed taxi",
+                    "note": "The appropriate mode and service depend on local operators and travel dates.",
+                }],
+                "alternatives": ["Compare current transit schedules, taxi fares, and route time"],
+            }
         road_route = calculate_road_route(
             origin, name, destination.get("lat"), destination.get("lon"),
-            country_code="bd" if route_country == "Bangladesh" else None,
+            country_code="bd" if route_country == "Bangladesh" else destination_country_code,
             country_name=route_country if route_country != "Not confirmed" else None,
         )
-    main_transport_vehicle = select_vehicle_type(vehicle_route["best_vehicle"])
-    main_cost = estimate_transport_cost(
-        main_transport_vehicle,
-        road_route["distance_km"],
-        request.travelers,
-        return_trip=True,
-    )
+    if route_country == "Bangladesh":
+        main_transport_vehicle = select_vehicle_type(vehicle_route["best_vehicle"])
+        main_cost = estimate_transport_cost(
+            main_transport_vehicle,
+            road_route["distance_km"],
+            request.travelers,
+            return_trip=True,
+        )
+    elif destination_unconfirmed:
+        main_cost = estimate_transport_cost(
+            "bus", None, request.travelers, return_trip=True,
+        )
+    else:
+        main_cost = _unpriced_fare(
+            vehicle_route["best_vehicle"], road_route["distance_km"], return_trip=True,
+        )
     route_segments = []
     if road_route["segments"]:
         segment = road_route["segments"][0]
@@ -308,14 +376,14 @@ def build_route_guidance(
         "legs": vehicle_route["legs"],
         "modes": modes,
         "transport_estimate_vehicle": vehicle_route["best_vehicle"],
-        "estimate_currency": "BDT",
+        "estimate_currency": "BDT" if route_country == "Bangladesh" else None,
         "travelers": request.travelers,
         "road_route": road_route,
         "transport_segments": route_segments,
         "transport_estimate": {
             "minimum": main_cost["minimum"],
             "maximum": main_cost["maximum"],
-            "currency": "BDT",
+            "currency": main_cost["currency"],
             "status": main_cost["status"],
             "basis": main_cost["basis"],
         },
@@ -324,10 +392,14 @@ def build_route_guidance(
         ),
         "route_label": "View OpenStreetMap route" if road_route["route_url"] else "Find destination on OpenStreetMap",
         "note": (
-            f"Return transport for the suggested vehicle combination "
-            f"({vehicle_route['best_vehicle']}) is an estimated fare range, not a live quote. "
-            "The route fare is estimated from road distance and the selected local fare range. "
-            "Boat and other non-road legs are not included. Confirm current prices, "
+            (
+                f"Return transport for the suggested vehicle combination "
+                f"({vehicle_route['best_vehicle']}) is an estimated fare range, not a live quote. "
+                "The route fare uses TripMate's Bangladesh planning ranges and road distance. "
+                if route_country == "Bangladesh" else
+                "No country-specific fare is available, so TripMate does not apply Bangladesh fares to this route. "
+            )
+            + "Boat and other non-road legs are not included. Confirm current prices, "
             "timetables, and service availability for your travel dates. "
             + road_route["note"]
         ),
@@ -346,11 +418,12 @@ def finalize_transport_estimates(
         segment["fare"] for segment in local_segments
         if segment["fare"]["status"] == "estimated_range"
     ]
+    fare_currency = "BDT" if destination.get("country") == "Bangladesh" else None
     local_estimate = {
         "minimum": sum(fare["minimum"] for fare in local_fares),
         "maximum": sum(fare["maximum"] for fare in local_fares),
-        "currency": "BDT",
-        "fare_data_status": "unverified_planning_ranges",
+        "currency": fare_currency,
+        "fare_data_status": "unverified_planning_ranges" if fare_currency else "unavailable",
         "status": "estimated_range" if local_complete and local_segments else (
             "partial" if local_fares else "unavailable"
         ),
@@ -371,8 +444,8 @@ def finalize_transport_estimates(
     route_guidance["total_transport_estimate"] = {
         "minimum": sum(fare["minimum"] for fare in all_fares),
         "maximum": sum(fare["maximum"] for fare in all_fares),
-        "currency": "BDT",
-        "fare_data_status": "unverified_planning_ranges",
+        "currency": fare_currency,
+        "fare_data_status": "unverified_planning_ranges" if fare_currency else "unavailable",
         "status": "estimated_range" if complete else (
             "partial" if all_fares else "unavailable"
         ),
@@ -380,8 +453,12 @@ def finalize_transport_estimates(
             "Total covers the estimated intercity return journey and routed local sightseeing segments. "
             "Ranges are planning estimates, not verified or live fares."
             if complete else
-            "Partial estimate: one or more journey segments could not be routed, priced, or cover non-road transport. "
-            "Unpriced segments are not included in this subtotal."
+            (
+                "No country-specific fare data is available; confirm transportation prices with local operators."
+                if not all_fares else
+                "Partial estimate: one or more journey segments could not be routed, priced, or cover non-road transport. "
+                "Unpriced segments are not included in this subtotal."
+            )
         ),
     }
 
@@ -392,7 +469,8 @@ def add_local_transport_estimates(
 ) -> tuple[list[dict[str, Any]], bool]:
     """Route each day's attraction loop and estimate each road segment."""
     all_segments: list[dict[str, Any]] = []
-    complete = bool(daily_plan)
+    has_local_fare_data = destination.get("country") == "Bangladesh"
+    complete = bool(daily_plan) and has_local_fare_data
     for day in daily_plan:
         stop_names = [
             stop["name"] for stop in day.get("stops", [])
@@ -417,8 +495,10 @@ def add_local_transport_estimates(
         vehicle_type = select_vehicle_type(local_guidance, local=True)
         day_segments = []
         for leg_index, leg in enumerate(route["segments"]):
-            fare = estimate_transport_cost(
-                vehicle_type, leg["distance_km"], travelers,
+            fare = (
+                estimate_transport_cost(vehicle_type, leg["distance_km"], travelers)
+                if has_local_fare_data else
+                _unpriced_fare(local_guidance, leg["distance_km"])
             )
             segment = {
                 **leg,
@@ -437,14 +517,16 @@ def add_local_transport_estimates(
         if route["status"] != "ready":
             complete = False
             if not day_segments:
+                unavailable_fare = (
+                    estimate_transport_cost(vehicle_type, None, travelers)
+                    if has_local_fare_data else _unpriced_fare(local_guidance, None)
+                )
                 day_segments.append({
                     "from": destination["name"],
                     "to": stop_names[0],
                     "vehicle": local_guidance,
-                    "fare_vehicle": estimate_transport_cost(vehicle_type, None)["vehicle"],
-                    "fare": estimate_transport_cost(
-                        vehicle_type, None, travelers,
-                    ),
+                    "fare_vehicle": unavailable_fare["vehicle"],
+                    "fare": unavailable_fare,
                     "distance_km": None,
                     "duration_minutes": None,
                     "geometry": None,
@@ -470,38 +552,46 @@ def build_itinerary(
     rate = float(currency_rate["rate"])
     budget_bdt = request.budget * rate
     style = request.travel_style.lower()
-    daily_base = float(destination["daily_cost"])
-    if any(word in style for word in ("budget", "cheap", "economy")):
-        daily_base *= 0.75
-    elif any(word in style for word in ("comfort", "luxury", "premium")):
-        daily_base *= 1.6
 
-    transport = float(destination["travel_cost"]) * people
-    accommodation = daily_base * 0.35 * days * people
-    food = daily_base * 0.30 * days * people
-    food_per_person_day = food / (days * people)
-    activities = daily_base * 0.20 * days * people
-    local_travel = daily_base * 0.10 * days * people
     transport_estimate = (route_guidance or {}).get("transport_estimate", {})
     local_estimate = (route_guidance or {}).get("local_transport_estimate", {})
+    total_transport_estimate = (route_guidance or {}).get("total_transport_estimate", {})
+    cost_estimate_incomplete = bool(
+        route_guidance
+        and total_transport_estimate.get("status") != "estimated_range"
+    )
+    transport_cost = None
     if transport_estimate.get("status") == "estimated_range":
-        transport = (
+        transport_cost = (
             transport_estimate["minimum"] + transport_estimate["maximum"]
         ) / 2
-    if local_estimate.get("status") == "estimated_range":
-        local_travel = (
+    local_transport_cost = None
+    if local_estimate.get("status") in {"estimated_range", "partial"}:
+        local_transport_cost = (
             local_estimate["minimum"] + local_estimate["maximum"]
         ) / 2
-    contingency = daily_base * 0.05 * days * people
-    estimated_total_bdt = transport + accommodation + food + activities + local_travel + contingency
+        if local_estimate.get("status") == "partial":
+            baseline_local_cost = estimate_trip_breakdown(
+                destination, days, people, style,
+            )["local_travel"]
+            local_transport_cost = max(local_transport_cost, baseline_local_cost)
+    elif destination.get("custom_destination"):
+        local_transport_cost = 0.0
+    breakdown_bdt = estimate_trip_breakdown(
+        destination, days, people, style,
+        transport_cost=transport_cost,
+        local_transport_cost=local_transport_cost,
+    )
+    estimated_total_bdt = sum(breakdown_bdt.values())
     budget_ok = estimated_total_bdt <= budget_bdt
-    transport /= rate
-    accommodation /= rate
-    food /= rate
-    food_per_person_day /= rate
-    activities /= rate
-    local_travel /= rate
-    contingency /= rate
+    breakdown = {key: value / rate for key, value in breakdown_bdt.items()}
+    transport = breakdown["transport"]
+    accommodation = breakdown["accommodation"]
+    food = breakdown["food"]
+    food_per_person_day = food / (days * people)
+    activities = breakdown["activities"]
+    local_travel = breakdown["local_travel"]
+    contingency = breakdown["contingency"]
     estimated_total = estimated_total_bdt / rate
 
     interests = [x.strip() for x in request.interests if x.strip()]
@@ -541,54 +631,45 @@ def build_itinerary(
     else:
         lines.extend(["", "## Internet research", "Live destination research could not be retrieved during this request. The plan below uses TripMate's starter destination data; check local details before travelling."])
 
+    main_estimate = vehicle_guidance.get("transport_estimate", {})
+    local_estimate = vehicle_guidance.get("local_transport_estimate", {})
+    total_transport = vehicle_guidance.get("total_transport_estimate", {})
     lines.extend([
         "",
-        "## Route and transport",
-        f"- Suggested route: {request.departure_city} to {destination['name']}",
-        f"- Budget-aware vehicle choice: {vehicle_guidance['recommended']}",
-        "- Suggested vehicles by route leg:",
+        "## Getting there",
+        f"**{request.departure_city} -> {destination['name']}**",
+        f"- Suggested travel: {vehicle_guidance.get('best_vehicle') or vehicle_guidance.get('recommended') or 'Confirm a suitable transport option for your dates.'}",
     ])
-    for leg in vehicle_guidance["legs"]:
-        lines.append(f"  - {leg['from']} to {leg['to']}: {leg['vehicle']}. {leg['note']}")
-    main_estimate = vehicle_guidance.get("transport_estimate", {})
+    route_legs = vehicle_guidance.get("legs", [])
+    if route_legs:
+        lines.extend(["", "### Suggested vehicles by route leg"])
+        for leg in route_legs:
+            lines.append(
+                f"- {leg.get('from', 'Start')} to {leg.get('to', 'Next stop')}: "
+                f"{leg.get('vehicle', 'Confirm local transport')}. "
+                f"{leg.get('note', 'Confirm current availability and fare.')}"
+            )
     if main_estimate.get("status") == "estimated_range":
         lines.append(
-            f"- Estimated intercity return transport: BDT "
-            f"{main_estimate['minimum']:,.0f}–{main_estimate['maximum']:,.0f} "
-            f"for {people} traveler(s), based on {vehicle_guidance['transport_estimate_vehicle']}."
+            f"- Intercity return: BDT {main_estimate['minimum']:,.0f}-{main_estimate['maximum']:,.0f}"
         )
     else:
+        lines.append("- Intercity fare: confirm a current route and fare with the operator")
+    if (
+        local_estimate.get("status") in {"estimated_range", "partial"}
+        and local_estimate.get("minimum") is not None
+        and local_estimate.get("maximum") is not None
+    ):
         lines.append(
-            "- Intercity return transport fare range is unavailable because a road distance could not be calculated."
+            f"- Local sightseeing transport: BDT {local_estimate['minimum']:,.0f}-{local_estimate['maximum']:,.0f}"
         )
-    lines.append("- Fare ranges are planning estimates; check current operator fares and schedules before travel.")
-    for segment in vehicle_guidance.get("transport_segments", []):
-        fare = segment["fare"]
-        distance = (
-            f"{segment['distance_km']} km, about {segment['duration_minutes']} min"
-            if segment.get("distance_km") is not None
-            else "route distance/time unavailable"
-        )
-        cost = (
-            f"BDT {fare['minimum']:,.0f}–{fare['maximum']:,.0f}"
-            if fare["status"] == "estimated_range"
-            else "fare range unavailable"
-        )
+    if total_transport.get("status") in {"estimated_range", "partial"}:
+        partial_label = " (partial estimate)" if total_transport["status"] == "partial" else ""
         lines.append(
-            f"- Transport segment: {segment['from']} to {segment['to']} — "
-            f"{segment['vehicle']}; {distance}; estimated {cost}."
-            f"{' Return fare estimate.' if segment['fare']['return_trip'] else ''}"
+            f"- **Estimated transport total{partial_label}: BDT "
+            f"{total_transport['minimum']:,.0f}-{total_transport['maximum']:,.0f}**"
         )
-    total_transport = vehicle_guidance.get("total_transport_estimate", {})
-    if total_transport:
-        if total_transport["status"] in {"estimated_range", "partial"}:
-            lines.append(
-                f"- **Estimated total transportation budget ({total_transport['status']}): "
-                f"BDT {total_transport['minimum']:,.0f}–{total_transport['maximum']:,.0f}.** "
-                f"{total_transport['note']}"
-            )
-        else:
-            lines.append(f"- **Transportation budget unavailable:** {total_transport['note']}")
+    lines.append("- Fare ranges are planning estimates, not live quotes. Unpriced legs are excluded.")
     if request.trip_type == "group":
         lines.append(
             f"- Group contribution: {money(float(request.contribution_per_person or 0), currency)} per member × {people} members."
@@ -639,25 +720,50 @@ def build_itinerary(
 
     lines.extend([
         "", "## Estimated budget breakdown",
-        f"- Transport to/from destination (budget estimate): {money(transport, currency)}",
+        (
+            "- Transport to/from destination: not priced; excluded from this subtotal."
+            if destination.get("custom_destination") and cost_estimate_incomplete
+            else f"- Transport to/from destination (planning allowance): {money(transport, currency)}"
+            if destination.get("country") != "Bangladesh"
+            else f"- Transport to/from destination (budget estimate): {money(transport, currency)}"
+        ),
         f"- Accommodation: {money(accommodation, currency)}",
         f"- Food planning estimate: {money(food, currency)} (about {money(food_per_person_day, currency)} per traveler per day; not a live menu price)",
-        f"- Activities: {money(activities, currency)}",
-        f"- Local travel: {money(local_travel, currency)}",
+        f"- Activities and attraction entry fees (allowance): {money(activities, currency)}",
+        (
+            "- Local travel: not priced; excluded from this subtotal."
+            if destination.get("custom_destination") and cost_estimate_incomplete
+            else f"- Local travel (planning allowance): {money(local_travel, currency)}"
+            if destination.get("country") != "Bangladesh"
+            else f"- Local travel: {money(local_travel, currency)}"
+        ),
         f"- Contingency: {money(contingency, currency)}",
         f"- **Estimated total: {money(estimated_total, currency)}**",
-        f"- **Remaining budget: {money(request.budget - estimated_total, currency) if budget_ok else 'Over budget by ' + money(estimated_total - request.budget, currency)}**",
+        (
+            "- **Budget fit: cannot be confirmed until unpriced transport segments are added.**"
+            if cost_estimate_incomplete
+            else f"- **Remaining budget: {money(request.budget - estimated_total, currency) if budget_ok else 'Over budget by ' + money(estimated_total - request.budget, currency)}**"
+        ),
     ])
+    if cost_estimate_incomplete:
+        lines.append(
+            "- **This is an incomplete planning subtotal.** Transport fares are unavailable or some routed segments are missing; confirm prices locally before deciding whether the trip fits your budget."
+        )
     if currency != "BDT":
         lines.append(
             f"- Catalog budget conversion: 1 {currency} = {rate:,.4f} BDT "
             f"(ExchangeRate-API rate updated {currency_rate['date']}); transport fare details remain in BDT."
         )
-    if not budget_ok:
+    if not budget_ok and not cost_estimate_incomplete:
         lines.extend([
             "",
             f"Your budget is too low for this trip. Please increase your budget by at least {money(estimated_total - request.budget, currency)} based on this estimate.",
             "You can also choose a closer destination or fewer days and compare current lower-cost transport and food options.",
+        ])
+    elif cost_estimate_incomplete:
+        lines.extend([
+            "",
+            "The budget fit is unknown until the unpriced transport segments are added.",
         ])
     else:
         lines.extend(["", "The rough estimate is within your stated budget. Keep a reserve and confirm actual transport and accommodation prices before booking."])
@@ -685,19 +791,24 @@ def build_itinerary(
     if request.additional_preferences.strip():
         lines.extend(["", "## Additional preference", request.additional_preferences.strip()])
 
+    unpriced_categories = []
+    if cost_estimate_incomplete:
+        if transport_estimate.get("status") != "estimated_range":
+            unpriced_categories.append("transport")
+        if local_estimate.get("status") != "estimated_range":
+            unpriced_categories.append("local_travel")
+        if not unpriced_categories:
+            unpriced_categories.append("transport")
     details = {
         "destination": destination["name"], "country": destination["country"],
         "estimated_total": round(estimated_total, 2), "currency": currency,
         "budget_breakdown": {
-            "transport": round(transport, 2),
-            "accommodation": round(accommodation, 2),
-            "food": round(food, 2),
-            "activities": round(activities, 2),
-            "local_travel": round(local_travel, 2),
-            "contingency": round(contingency, 2),
+            key: round(value, 2) for key, value in breakdown.items()
         },
         "food_per_person_per_day": round(food_per_person_day, 2),
         "within_budget": budget_ok, "budget_difference": round(request.budget - estimated_total, 2),
+        "cost_estimate_status": "partial" if cost_estimate_incomplete else "estimated",
+        "unpriced_categories": unpriced_categories,
         "research_source": research["url"] if research else None,
         "weather_source": weather["source"] if weather else None,
         "trip_type": request.trip_type,
@@ -789,17 +900,76 @@ def recommend_trips(request: TripRequest):
     }
 
 
+def _suggested_questions_for_chat(
+    message: str, reply: str, history: list[dict[str, str]] | None = None,
+    destination: str = "",
+) -> list[str]:
+    """Suggest next questions from the active attraction or subject."""
+    filtered_history = filter_conversation_history(history or [], destination)
+    filtered_reply = filter_conversation_history(
+        [{"role": "assistant", "content": reply}], destination,
+    )
+    context = " ".join([
+        message,
+        *[item["content"] for item in filtered_reply],
+        *[
+            str(item.get("content", "")) for item in filtered_history[-6:]
+            if isinstance(item.get("content"), str)
+        ],
+    ]).casefold()
+    if "goaldi" in context and (
+        "sonargaon" in destination.casefold()
+        or "goaldi" in message.casefold()
+    ):
+        return [
+            "Who built Goaldi Mosque and what does its inscription say?",
+            "What is special about Goaldi Mosque’s dome and corner towers?",
+            "What are the three mihrabs in Goaldi Mosque?",
+            "When was Goaldi Mosque restored, and what was repaired?",
+            "How can I visit Goaldi Mosque from Dhaka?",
+        ]
+    if any(term in context for term in ("mosque", "temple", "palace", "fort", "museum", "monument")):
+        return [
+            "Who built this historic attraction and when?",
+            "What architectural details should I look for?",
+            "What is known about its restoration and preservation?",
+            "What other heritage sites are nearby?",
+            "How can I get there from Dhaka?",
+        ]
+    if any(term in context for term in ("architecture", "architectural", "history", "heritage", "historic")):
+        return [
+            "Who built this attraction and when?",
+            "Which architectural details are most distinctive?",
+            "What role did it play in local history?",
+            "What other heritage places are nearby?",
+            "How can I plan a visit?",
+        ]
+    place = destination.strip() or "this destination"
+    return [
+        f"What are the top attractions in {place}?",
+        f"How can I get around {place}?",
+        f"What is the best time to visit {place}?",
+        f"What local food should I try in {place}?",
+    ]
+
+
 @app.post("/chat")
 def chat_with_tripmate(request: ChatRequest):
     message = request.message.strip()
     trip = request.trip.model_copy(deep=True)
+    history = filter_conversation_history(
+        request.history, str(trip.destination or ""),
+    )
     message_lower = message.casefold().replace("’", "'")
     question_type = classify_travel_question(message)
-    if question_type is None:
+    information_question = (
+        question_type is None and is_destination_information_question(message)
+    )
+    if question_type is None and not information_question:
         previous_question = next(
             (
                 item.get("content", "")
-                for item in reversed(request.history)
+                for item in reversed(history)
                 if item.get("role") == "user" and isinstance(item.get("content"), str)
             ),
             "",
@@ -826,7 +996,7 @@ def chat_with_tripmate(request: ChatRequest):
         "thailand": "Thailand", "bangladesh": "Bangladesh",
     }
     requested_country = next((country for alias, country in country_aliases.items() if alias in message_lower), None)
-    if not explicit_places and requested_country:
+    if not explicit_places and requested_country and not information_question:
         explicit_places = [place for place in DESTINATIONS if place["country"].casefold() == requested_country.casefold()]
     mentions_past_visit = any(phrase in message_lower for phrase in ("visited", "been to", "already been", "i saw", "i have seen", "already saw"))
     if mentions_past_visit:
@@ -865,7 +1035,8 @@ def chat_with_tripmate(request: ChatRequest):
     if preference_intent:
         trip.feedback = "; ".join(filter(None, (trip.feedback.strip(), message.strip())))[:300]
     should_discover = bool(
-        preference_intent or explicit_places or requested_country or mentions_past_visit
+        not information_question
+        and (preference_intent or explicit_places or requested_country or mentions_past_visit)
     )
     groups = {"within_budget": [], "stretch": []}
     if should_discover and not question_type:
@@ -889,20 +1060,37 @@ def chat_with_tripmate(request: ChatRequest):
     if named_destination is None and explicit_places and len(explicit_places) == 1:
         named_destination = explicit_places[0]
     focus = named_destination
-    if focus is None and trip.destination:
-        focus = next((place for place in DESTINATIONS if place["name"].casefold() == trip.destination.casefold()), None)
-    if focus is None and question_type == "transport":
-        route_match = re.search(
+    if question_type == "transport":
+        route_target = re.search(
             r"\bfrom\s+.+?\s+to\s+(.+?)(?:\s+(?:by|using)\s+"
             r"(?:bus|train|cng|auto[- ]?rickshaw|rickshaw|ride[- ]?sharing))?[?.!]*$",
             message,
             re.IGNORECASE,
         )
-        if route_match:
-            focus = {
-                "name": route_match.group(1).strip(" ,?.!"),
-                "scope": "local",
-            }
+        if not route_target:
+            route_target = re.search(
+                r"\b(?:go|get|travel|reach)\s+to\s+(.+?)(?:\s+from\s+.+)?[?.!]*$",
+                message,
+                re.IGNORECASE,
+            )
+        if route_target:
+            target_name = route_target.group(1).strip(" ,?.!")
+            target_key = target_name.casefold()
+            if target_key in {"chittagong", "chittagong city"}:
+                target_key = "chattogram"
+            focus = next(
+                (
+                    place for place in DESTINATIONS
+                    if place["name"].casefold() == target_key
+                    or (
+                        destination_alias(place["name"])
+                        and destination_alias(place["name"]).casefold() == target_key
+                    )
+                ),
+                {"name": target_name, "scope": "local", "country": "Bangladesh"},
+            )
+    if focus is None and trip.destination:
+        focus = next((place for place in DESTINATIONS if place["name"].casefold() == trip.destination.casefold()), None)
     answer_media: list[dict[str, str]] = []
     answer_sources: list[dict[str, str]] = []
     if question_type and focus:
@@ -937,7 +1125,7 @@ def chat_with_tripmate(request: ChatRequest):
                     if max_rain is not None:
                         reply += f" The available Open-Meteo forecast for your dates shows a maximum daily precipitation probability of {max_rain}% across {len(rain_values)} forecast day(s); forecasts can change."
                         answer_sources.append({"name": "Open-Meteo forecast", "url": "https://open-meteo.com/"})
-        research = None if question_type == "budget" else wikipedia_research(focus["name"])
+        research = None if question_type in {"budget", "cost_estimate"} else wikipedia_research(focus["name"])
         photo = None
         if question_type == "activities" and routes and routes[0]["places"]:
             photo = wikipedia_page_research(routes[0]["places"][0])
@@ -952,7 +1140,7 @@ def chat_with_tripmate(request: ChatRequest):
             answer_sources.append({"name": photo["source"], "url": photo["url"]})
     elif question_type:
         reply = "Which destination are you asking about? Use “Ask about this place” on a destination card, or mention its name in your question. The cards include destination pictures."
-    elif requested_country and explicit_places:
+    elif requested_country and explicit_places and not information_question:
         options = [item for group in groups.values() for item in group]
         if options:
             selected = options[0]
@@ -974,6 +1162,8 @@ def chat_with_tripmate(request: ChatRequest):
         reply = f"I’ll look for Bangladesh destinations related to {', '.join(additions)} and compare them with your budget. Choose a result to see its day-by-day plan."
     elif mentions_past_visit and trip.visited_places:
         reply = f"I’ve marked {', '.join(sorted(mentioned_places))} as already visited. Choose a destination and I’ll avoid those stops in the itinerary."
+    elif information_question:
+        reply = ""
     elif explicit_places and matches:
         selected = next(
             (
@@ -1008,10 +1198,11 @@ def chat_with_tripmate(request: ChatRequest):
         reply = "I’ve refreshed the destination ideas using your message and trip details. Tell me what kind of place you want, or choose a destination to build its itinerary."
     else:
         reply = "I couldn’t find a matching destination in the current Bangladesh catalog. Try a preference such as mountains, beaches, nature, history, or tea gardens."
+    needs_food_research = question_type == "food" and not reply
     deterministic_reply = bool(
-        question_type or additions or mentions_past_visit
-        or (requested_country and explicit_places)
-        or (explicit_places and matches)
+        (question_type and not needs_food_research) or additions or mentions_past_visit
+        or (not information_question and requested_country and explicit_places)
+        or (not information_question and explicit_places and matches)
     )
     if deterministic_reply:
         local_result = {"reply": reply, "sources": [], "status": "tripmate_tools"}
@@ -1020,9 +1211,9 @@ def chat_with_tripmate(request: ChatRequest):
             message,
             trip.model_dump(),
             groups,
-            request.history,
+            history,
             knowledge_base=get_knowledge_base(),
-            fallback_reply=reply,
+            fallback_reply=None if information_question else reply,
         )
     reply = local_result["reply"]
     answer_sources.extend(local_result["sources"])
@@ -1047,6 +1238,9 @@ def chat_with_tripmate(request: ChatRequest):
         "recommendations": groups,
         "answer_media": answer_media,
         "answer_sources": answer_sources,
+        "suggested_questions": _suggested_questions_for_chat(
+            message, reply, history, str(trip.destination or ""),
+        ),
         "agent_status": agent_status,
     }
 
@@ -1068,6 +1262,28 @@ def plan_trip(request: TripRequest):
             if not ranked:
                 raise HTTPException(status_code=422, detail="No more matching destinations are available. Change your preferences or clear the exclusions to try again.")
         destination = ranked[0]["destination"] if ranked else choose_destination(request)
+        if destination.get("scope") == "unknown":
+            resolved = resolve_destination(destination["name"])
+            if not resolved:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"TripMate could not verify “{destination['name']}”. "
+                        "Enter a recognizable city or region and include its country if the name is ambiguous."
+                    ),
+                )
+            destination.update(resolved)
+            destination.update({
+                "scope": "local" if resolved["country_code"] == "bd" else "international",
+                "tags": request.interests,
+                "daily_cost": 3000 if resolved["country_code"] == "bd" else 7000,
+                "travel_cost": 0,
+                "summary": (
+                    f"{resolved['name']} is in {resolved['country']}. "
+                    "TripMate will use nearby public-place research and clearly mark any prices it cannot verify."
+                ),
+                "custom_destination": True,
+            })
         if not ranked:
             estimate = estimate_trip_cost(destination, request.duration_days, request.travelers, request.travel_style)
             ranked = [{
@@ -1096,6 +1312,9 @@ def plan_trip(request: TripRequest):
         daily_plan, hotel_options = destination_days(
             destination["name"], request.duration_days, request.budget, request.currency,
             request.visited_places,
+            latitude=destination.get("lat"),
+            longitude=destination.get("lon"),
+            country_name=destination.get("country"),
         )
         estimated_total = estimate_trip_cost(
             destination, request.duration_days, request.travelers, request.travel_style,
@@ -1143,13 +1362,21 @@ def plan_trip(request: TripRequest):
                 if stop["source"] and not any(source["url"] == stop["source"]["url"] for source in sources):
                     sources.append({"name": stop["source"]["name"], "url": stop["source"]["url"], "type": "attraction summary and image"})
         budget_warning = None
-        if not details["within_budget"]:
+        if (
+            not details["within_budget"]
+            and details["cost_estimate_status"] != "partial"
+        ):
             budget_warning = (
                 f"Your budget is too low for this trip. Please increase your budget by at least "
                 f"{request.currency.upper()} {details['budget_difference'] * -1:,.0f}, based on TripMate's estimate."
             )
+        plan_message = budget_warning or (
+            "TripMate created a plan, but could not verify every transport fare; the displayed total is incomplete."
+            if details["cost_estimate_status"] == "partial"
+            else "TripMate created your travel plan using its own Python planning engine."
+        )
         return {
-            "message": budget_warning or "TripMate created your travel plan using its own Python planning engine.",
+            "message": plan_message,
             "budget_warning": budget_warning,
             "model": None,
             "trip": request.model_dump(),
@@ -1161,7 +1388,13 @@ def plan_trip(request: TripRequest):
             "live_data_used": bool(sources),
             "sources": sources,
             "details": details,
-            "note": ("Your budget is too low for the displayed trip estimate; please increase it or choose fewer days/a closer destination. " if recommendations and not any(option["within_budget"] for option in recommendations) else "") + "TripMate ranks destinations with Python decision rules and enriches options with public research when available. When configured, OpenRouteService calculates a driving route using OpenStreetMap data; it does not calculate public-transit or flight routes. Transport, food, and accommodation amounts are planning estimates, not live quotes. Confirm current prices and access rules before booking.",
+            "note": (
+                "Some fares are unavailable, so the total is incomplete; confirm transportation and local prices before deciding whether the trip fits your budget. "
+                if details["cost_estimate_status"] == "partial" else
+                "Your budget is too low for the displayed trip estimate; please increase it or choose fewer days/a closer destination. "
+                if recommendations and not any(option["within_budget"] for option in recommendations) else
+                ""
+            ) + "TripMate ranks destinations with Python decision rules and enriches options with public research when available. When configured, OpenRouteService calculates a driving route using OpenStreetMap data; it does not calculate public-transit or flight routes. Transport, food, and accommodation amounts are planning estimates, not live quotes. Confirm current prices and access rules before booking.",
         }
     except HTTPException:
         raise

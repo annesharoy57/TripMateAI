@@ -1,16 +1,43 @@
 # TripMate local AI agent and routing setup
 
-TripMate answers tourism questions with its own Python service, a local
-SQLite/FTS5 knowledge base, and a CPU-running Qwen GGUF model through
-llama.cpp. Inference does not use Gemini, ChatGPT, or another hosted AI API.
+TripMate answers tourism questions with its own Python service and a local
+SQLite/FTS5 knowledge base. AI inference can use the bundled CPU-running Qwen
+GGUF model through llama.cpp, or an optional OpenAI-compatible hosted API.
 Trip-planning, route, fare, and budget calculations remain deterministic Python
-tools; they are not delegated to the language model. For open-ended questions,
-Qwen selects from a bounded set of validated research tools: local knowledge
-search, DuckDuckGo web search, and extraction of pages returned by that search.
-Python executes the requested tools and supplies their results back to Qwen for
-up to two sequential tool calls before answer generation.
+tools; they are not delegated to the language model. For open-ended questions, the agent selects from bounded research tools:
+local knowledge search, general web search, and extraction of returned pages.
+When Gemini is configured, general web search uses Google Search grounding and
+its citations; if grounding is unavailable, TripMate tries DuckDuckGo and then
+Wikipedia's public search API. Python supplies retrieved evidence back to the
+agent before answer generation.
 Common budget questions use the active itinerary's exact estimate and cost
 breakdown, so that answer does not wait on local model inference.
+Destination ranking and itinerary budgets use the same six-category baseline:
+round-trip transport, accommodation, food, activities/entry allowance, local
+travel, and contingency. When a route fare is available, the itinerary replaces
+the transport baseline with the routed estimate and recalculates the total.
+Entry fees are an allowance, not a quote for a specific attraction.
+
+## Choose an AI provider
+
+Local inference is the default and keeps prompts on this machine. For stronger
+chat responses, copy `.env.example` to `.env`, set
+`TRIPMATE_AI_PROVIDER=openai_compatible`, and configure
+`TRIPMATE_AI_API_KEY` and `TRIPMATE_AI_MODEL` for your provider. The default
+base URL is OpenAI's API; compatible providers can set
+`TRIPMATE_AI_BASE_URL` to their HTTPS API base URL. Never commit or share the
+key. Hosted inference sends the current question and relevant trip/chat context
+to that provider. Check `/health` to see which provider is active and ready.
+For Gemini's OpenAI-compatible API, set `GEMINI_API_KEY` and `GEMINI_MODEL`;
+TripMate selects Gemini's compatible endpoint automatically unless an explicit
+`TRIPMATE_AI_BASE_URL` is configured.
+Google Search grounding uses the Gemini API quota for that feature. If that
+quota is exhausted, TripMate falls back to public search sources and keeps the
+citations it can verify.
+
+If hosted AI is not configured or unavailable, TripMate returns its grounded
+fallback answer and an explicit provider error; it does not silently send data
+to another provider.
 
 ## Set up the local model
 
@@ -48,7 +75,7 @@ Start the agent from this directory so Laravel can reach its default local
 endpoint at `http://127.0.0.1:8001`:
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8001
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8001 --reload
 ```
 
 ## Local tourism knowledge
@@ -67,10 +94,11 @@ what is known. Avoid embedding changing prices or access notices as timeless
 facts.
 ```
 
-The index is created lazily and cached by the running service; restart the
-agent after adding or editing files. Documents without a source URL are still
-retrieved locally but are not presented as external links. If local retrieval
-finds no relevant note, the research planner can search the web and extract
+The index is created lazily and cached by the running service. Markdown and text
+notes are re-indexed automatically when their file changes; Python code changes
+are picked up by Uvicorn's development reload. Documents without a source URL
+are still retrieved locally but are not presented as external links. If local
+retrieval finds no relevant note, the research planner can search the web and extract
 pages instead of stopping immediately. Search results and page text are
 retrieved at request time, but are not independently fact-checked; the model is
 instructed to use only retrieved evidence and to abstain when it is insufficient.
@@ -94,7 +122,7 @@ an explicit service error instead of comparing amounts in different currencies.
 Transport fare ranges remain labeled in BDT because their underlying planning
 assumptions are BDT-based; they are not current operator quotes.
 
-The model's license, runtime, and knowledge base are self-managed locally.
+The local model's license, runtime, and knowledge base are self-managed locally.
 Some existing TripMate features still use public non-AI services for optional
 research, weather, geocoding, and routing; those are described below.
 

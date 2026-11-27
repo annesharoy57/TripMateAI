@@ -3,14 +3,38 @@
 from typing import Any
 
 
-def estimate_trip_cost(destination: dict[str, Any], days: int, travelers: int, style: str) -> float:
+def estimate_trip_breakdown(
+    destination: dict[str, Any], days: int, travelers: int, style: str,
+    *, transport_cost: float | None = None,
+    local_transport_cost: float | None = None,
+) -> dict[str, float]:
+    """Estimate every budget category using the catalog's per-person daily baseline."""
     daily = float(destination["daily_cost"])
     style = style.lower()
     if any(word in style for word in ("budget", "cheap", "economy")):
         daily *= 0.75
     elif any(word in style for word in ("comfort", "luxury", "premium")):
         daily *= 1.6
-    return (float(destination["travel_cost"]) + daily * days) * travelers
+
+    party_days = days * travelers
+    return {
+        "transport": (
+            float(destination["travel_cost"]) * travelers
+            if transport_cost is None else transport_cost
+        ),
+        "accommodation": daily * 0.35 * party_days,
+        "food": daily * 0.30 * party_days,
+        "activities": daily * 0.20 * party_days,
+        "local_travel": (
+            daily * 0.10 * party_days
+            if local_transport_cost is None else local_transport_cost
+        ),
+        "contingency": daily * 0.05 * party_days,
+    }
+
+
+def estimate_trip_cost(destination: dict[str, Any], days: int, travelers: int, style: str) -> float:
+    return sum(estimate_trip_breakdown(destination, days, travelers, style).values())
 
 
 def rank_destinations(
